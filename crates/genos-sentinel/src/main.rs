@@ -4,8 +4,10 @@
 //! - `genos-sentinel verify-safe-tx --json <json>`: Audits a Safe{Wallet} EIP-712 transaction JSON against `DELEGATECALL` blind-signing.
 
 use std::env;
+use std::sync::{Arc, Mutex};
 
-use genos_sentinel::sentinel::run_all_redteam_scenarios;
+use genos_sentinel::rpc_proxy::{bind_eth_rpc_proxy, serve_eth_rpc_proxy};
+use genos_sentinel::sentinel::{run_all_redteam_scenarios, SignedAuditLedger};
 use genos_sentinel::txdecode::{
     audit_safe_tx_json, decode_transaction, parse_hex, ChainId, RiskLevel,
 };
@@ -136,9 +138,46 @@ fn main() {
                 }
             }
         }
+        "proxy" => {
+            let mut listen = "127.0.0.1:8545".to_string();
+            let mut upstream = "127.0.0.1:8546".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--listen" if i + 1 < args.len() => {
+                        listen = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--upstream" if i + 1 < args.len() => {
+                        upstream = args[i + 1].clone();
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let ledger = Arc::new(Mutex::new(SignedAuditLedger::new(
+                *b"GENOS_SENTINEL_LIVE_RPC_SEED_26!",
+            )));
+            match bind_eth_rpc_proxy(&listen, upstream.clone(), Arc::clone(&ledger)) {
+                Ok((bound, listener)) => {
+                    println!("================================================================================");
+                    println!("  GENOS SENTINEL — LIVE ETHEREUM JSON-RPC SECURITY PROXY");
+                    println!("  Listening : http://{}", bound);
+                    println!("  Upstream  : http://{}", upstream);
+                    println!("  Blocking  : EIP-7702 (0x04), Safe DELEGATECALL (op=1), Unlimited ERC-20 Approve");
+                    println!("================================================================================");
+                    serve_eth_rpc_proxy(listener, upstream, ledger);
+                }
+                Err(e) => {
+                    eprintln!("[genos-sentinel] {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
         "--help" | "-h" => {
             println!("Usage:");
             println!("  genos-sentinel redteam");
+            println!("  genos-sentinel proxy --listen 127.0.0.1:8545 --upstream 127.0.0.1:8546");
             println!("  genos-sentinel inspect-tx --chain <eth|btc> --raw <0x...>");
             println!("  genos-sentinel verify-safe-tx --json '<json>'");
         }

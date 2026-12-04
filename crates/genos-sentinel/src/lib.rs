@@ -5,6 +5,7 @@
 pub mod a2a;
 pub mod policy;
 pub mod quorum;
+pub mod rpc_proxy;
 pub mod sentinel;
 pub mod shield;
 pub mod txdecode;

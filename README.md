@@ -2,9 +2,10 @@
 
 **Zero-Trust Capability, DIFC & Transactional Escrow Kernel for AI Agents (`genos-guard`) and High-Security Custody / A2A Infrastructure (`genos-sentinel`).**
 
+[![CI](https://github.com/genaropass/Gen-OS/actions/workflows/ci.yml/badge.svg)](https://github.com/genaropass/Gen-OS/actions/workflows/ci.yml)
 [![Rust 1.99.0 Stable](https://img.shields.io/badge/Rust-1.99.0_Stable-orange?logo=rust)](https://www.rust-lang.org/)
 [![Zero External Dependencies](https://img.shields.io/badge/Dependencies-0_crates.io-brightgreen)](#architecture-one-no_std-core-three-execution-engines)
-[![Tests](https://img.shields.io/badge/Tests-102%2F102_Passing-success)](docs/EVIDENCIA.md)
+[![Tests](https://img.shields.io/badge/Tests-103%2F103_Passing-success)](docs/EVIDENCIA.md)
 [![PQC](https://img.shields.io/badge/PQC-XMSS_%2B_WOTS%2B-blueviolet)](#architecture-one-no_std-core-three-execution-engines)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -72,15 +73,28 @@ A `#![no_std]` Rust microkernel booting via Limine 8.7.0 UEFI with 4-level pagin
 
 ---
 
-## ⚡ Quick Start: Try Both Live Demos in 30 Seconds
+## ⚡ Quick Start: Install or Try Both Live Demos in 30 Seconds
 
-### Demo A — Replay the Lazarus / Binance (EIP-7702) & Bybit (Safe `DELEGATECALL`) Defense Suite
+### One-Line Binary Install (No Rust Toolchain Required)
+```bash
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/genaropass/Gen-OS/main/scripts/install.sh | bash
+```
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/genaropass/Gen-OS/main/scripts/install.ps1 | iex
+```
+
+### Demo A — Replay the Lazarus / Binance (EIP-7702) & Bybit (Safe `DELEGATECALL`) Defense Suite or Start the Live Ethereum RPC Proxy
 
 ```powershell
-# 1. Run the 4 adversarial red-team scenarios
+# 1. Run all 5 adversarial red-team scenarios (EIP-7702, Safe DELEGATECALL, Shield, Quorum, East-West A2A)
 cargo run --quiet -p genos-sentinel -- redteam
 
-# 2. Audit a raw Safe{Wallet} EIP-712 JSON payload with a hidden DELEGATECALL (operation=1)
+# 2. Start the live Ethereum JSON-RPC security proxy (point MetaMask / Foundry / Web3 Agents to 127.0.0.1:8545)
+cargo run --quiet -p genos-sentinel -- proxy --listen 127.0.0.1:8545 --upstream 127.0.0.1:8546
+
+# 3. Audit a raw Safe{Wallet} EIP-712 JSON payload with a hidden DELEGATECALL (operation=1)
 cargo run --quiet -p genos-sentinel -- verify-safe-tx --json '{"to":"0xdededededededededededededededededededede","value":0,"operation":1,"data":"0x"}'
 ```
 

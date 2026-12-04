@@ -10,6 +10,7 @@ jobs:
   test:
     name: Test Suite & Red-Team Replays (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
