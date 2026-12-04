@@ -330,6 +330,10 @@ pub struct RpcSummary {
     pub method: Option<String>,
     /// If `method == "tools/call"`, holds `params.name` and serialized `params.arguments`.
     pub tool_call: Option<ToolCallParams>,
+    /// If `method == "resources/read"`, holds `params.uri`.
+    pub resource_uri: Option<String>,
+    /// If `method == "prompts/get"`, holds `params.name`.
+    pub prompt_name: Option<String>,
     /// True if the message is a response (`result` or `error` field present, no `method`).
     pub is_response: bool,
 }
@@ -363,11 +367,31 @@ pub fn inspect_rpc(val: &JsonValue) -> RpcSummary {
         None
     };
 
+    let resource_uri = if method.as_deref() == Some("resources/read") {
+        val.get("params")
+            .and_then(|p| p.get("uri"))
+            .and_then(|u| u.as_str())
+            .map(String::from)
+    } else {
+        None
+    };
+
+    let prompt_name = if method.as_deref() == Some("prompts/get") {
+        val.get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(|n| n.as_str())
+            .map(String::from)
+    } else {
+        None
+    };
+
     RpcSummary {
         id_key,
         id_value,
         method,
         tool_call,
+        resource_uri,
+        prompt_name,
         is_response,
     }
 }

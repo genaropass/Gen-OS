@@ -227,6 +227,16 @@ pub struct XmssKeyPair {
 impl XmssKeyPair {
     /// Generates a deterministic XMSS Merkle tree of height `height` (`1..=8`, i.e. `2..=256` signatures).
     pub fn from_seed(master_seed: [u8; 32], height: u8) -> Result<Self, XmssError> {
+        Self::from_seed_with_index(master_seed, height, 0)
+    }
+
+    /// Restores a stateful XMSS keypair at a persisted monotonic `next_leaf_index`.
+    /// Used by `FileBackedXmssSigner` so process restarts never reuse consumed WOTS leaves.
+    pub fn from_seed_with_index(
+        master_seed: [u8; 32],
+        height: u8,
+        next_leaf_index: u32,
+    ) -> Result<Self, XmssError> {
         if height == 0 || height > 8 {
             return Err(XmssError::InvalidHeight);
         }
@@ -256,10 +266,14 @@ impl XmssKeyPair {
         Ok(Self {
             master_seed,
             height,
-            next_leaf_index: 0,
+            next_leaf_index: next_leaf_index.min(num_leaves as u32),
             public_key: XmssPublicKey { root, height },
             tree_levels,
         })
+    }
+
+    pub fn next_leaf_index(&self) -> u32 {
+        self.next_leaf_index
     }
 
     pub fn public_key(&self) -> XmssPublicKey {
@@ -427,9 +441,9 @@ pub struct MerkleProofStep {
     pub sibling_hash: [u8; 32],
 }
 
-/// Prueba de membresía verificable de conocimiento cero (Zero-Knowledge Merkle Inclusion Proof)
-/// Demuestra formalmente que una acción o registro causal está incluido en el estado raíz del kernel
-/// sin revelar el contenido de ningún otro registro del sistema.
+/// Prueba de inclusión verificable de Merkle (Merkle Inclusion Proof)
+/// Demuestra matemáticamente que una acción o registro causal está incluido en el estado raíz del kernel
+/// revelando únicamente los hashes hermanos en la ruta de autenticación.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CausalMembershipProof {
     pub effect_id: EffectId,

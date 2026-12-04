@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use capability_engine::{CSpace, CapId, ObjectId, Permissions};
 use causal_core::hash::sha256;
-use causal_core::pqc::{PqcKeyPair, PqcPublicKey, PqcSignature};
+use causal_core::pqc::{PqcKeyPair, PqcPublicKey, PqcSignature, XmssKeyPair, XmssPublicKey, XmssSignature};
 use causal_core::{BranchId, EffectId, EscrowManager, SecurityLabel, TaintMask};
 
 use crate::policy::{ChainLimits, CustodyPolicy, PolicyVerdict};
@@ -59,8 +59,7 @@ pub struct SignedLedgerEntry {
     pub detail: String,
     pub prev_hash: [u8; 32],
     pub entry_hash: [u8; 32],
-    pub sentinel_pubkey: PqcPublicKey,
-    pub sentinel_signature: PqcSignature,
+    pub sentinel_signature: XmssSignature,
 }
 
 impl SignedLedgerEntry {
@@ -85,21 +84,29 @@ impl SignedLedgerEntry {
     }
 }
 
-/// Append-only ledger where every entry is signed by the Sentinel authority key,
-/// closing Gap B7 (prevents an attacker with disk access from rewriting the hash chain).
+/// Append-only ledger where every entry is signed with a stateful multi-use XMSS keypair.
+/// Security invariant: the pinned `XmssPublicKey` root is exported and verified EXTERNALLY
+/// (`verify_integrity(&external_pubkey)`), so an attacker with disk access cannot rewrite
+/// both the entries and the trust anchor.
 pub struct SignedAuditLedger {
     pub entries: Vec<SignedLedgerEntry>,
-    pub trusted_sentinel_roots: Vec<[u8; 32]>,
-    signing_seed_base: [u8; 32],
+    xmss_signer: XmssKeyPair,
 }
 
 impl SignedAuditLedger {
     pub fn new(signing_seed_base: [u8; 32]) -> Self {
+        // Height 8 -> 256 stateful XMSS signatures under a single 32-byte external root
+        let xmss_signer = XmssKeyPair::from_seed(signing_seed_base, 8)
+            .expect("XMSS height 8 is always valid");
         Self {
             entries: Vec::new(),
-            trusted_sentinel_roots: Vec::new(),
-            signing_seed_base,
+            xmss_signer,
         }
+    }
+
+    /// Exports the 32-byte XMSS root public key to be pinned externally (e.g. HSM / offline verifier).
+    pub fn external_public_key(&self) -> XmssPublicKey {
+        self.xmss_signer.public_key()
     }
 
     pub fn append(
@@ -124,14 +131,10 @@ impl SignedAuditLedger {
             &prev_hash,
         );
 
-        // Derive a unique one-time WOTS keypair per ledger sequence number
-        let mut per_entry_seed = [0u8; 40];
-        per_entry_seed[0..32].copy_from_slice(&self.signing_seed_base);
-        per_entry_seed[32..40].copy_from_slice(&seq.to_le_bytes());
-        let kp = PqcKeyPair::from_seed(sha256(&per_entry_seed));
-        let pubkey = kp.public_key();
-        let sig = kp.sign(&entry_hash);
-        self.trusted_sentinel_roots.push(pubkey.root);
+        let sig = self
+            .xmss_signer
+            .sign(&entry_hash)
+            .expect("XMSS ledger capacity (256 entries) exceeded");
 
         self.entries.push(SignedLedgerEntry {
             seq,
@@ -141,16 +144,19 @@ impl SignedAuditLedger {
             detail: detail.to_string(),
             prev_hash,
             entry_hash,
-            sentinel_pubkey: pubkey,
             sentinel_signature: sig,
         });
         seq
     }
 
-    /// Verifies both the SHA-256 hash chain AND the pinned Sentinel WOTS signature on every entry.
-    pub fn verify_integrity(&self) -> Result<usize, String> {
+    /// Verifies both the SHA-256 hash chain AND every XMSS signature against an EXTERNALLY pinned
+    /// `XmssPublicKey` (not stored inside the ledger entries).
+    pub fn verify_integrity_with_pubkey(
+        &self,
+        external_pubkey: &XmssPublicKey,
+    ) -> Result<usize, String> {
         let mut expected_prev = [0u8; 32];
-        for (idx, entry) in self.entries.iter().enumerate() {
+        for entry in &self.entries {
             if entry.prev_hash != expected_prev {
                 return Err(format!("Broken prev_hash link at seq #{}", entry.seq));
             }
@@ -165,25 +171,21 @@ impl SignedAuditLedger {
             if recomputed != entry.entry_hash {
                 return Err(format!("Tampered entry_hash at seq #{}", entry.seq));
             }
-            let pinned_root = self
-                .trusted_sentinel_roots
-                .get(idx)
-                .ok_or_else(|| format!("Missing pinned Sentinel root for seq #{}", entry.seq))?;
-            if &entry.sentinel_pubkey.root != pinned_root {
+            if !external_pubkey.verify(&entry.entry_hash, &entry.sentinel_signature) {
                 return Err(format!(
-                    "Forged Sentinel public key at seq #{} (rewrite attack detected)",
+                    "Invalid XMSS signature against external pinned root at seq #{} (rewrite attack detected)",
                     entry.seq
                 ));
-            }
-            if !entry
-                .sentinel_pubkey
-                .verify(&entry.entry_hash, &entry.sentinel_signature)
-            {
-                return Err(format!("Invalid Sentinel signature at seq #{}", entry.seq));
             }
             expected_prev = entry.entry_hash;
         }
         Ok(self.entries.len())
+    }
+
+    /// Convenience wrapper verifying against this instance's own public key.
+    pub fn verify_integrity(&self) -> Result<usize, String> {
+        let pk = self.external_public_key();
+        self.verify_integrity_with_pubkey(&pk)
     }
 }
 
@@ -1019,29 +1021,26 @@ mod tests {
     #[test]
     fn test_signed_audit_ledger_detects_full_chain_rewrite_attack() {
         let mut ledger = SignedAuditLedger::new(*b"SENTINEL_LEDGER_KEY_SEED_0000001");
+        let external_pinned_pubkey = ledger.external_public_key();
         ledger.append(100, "peer-1", "COSIGN_ALLOW", "Transfer 100");
         ledger.append(105, "peer-1", "CIRCUIT_FREEZE", "Blocked EIP-7702");
-        assert_eq!(ledger.verify_integrity().unwrap(), 2);
-
-        // Suppose an attacker with disk write access alters entry #2 and recomputes its SHA-256 hash
-        // and signs it with their own forged WOTS keypair:
-        let fake_kp = PqcKeyPair::from_seed(*b"ATTACKER_FORGED_KEY_SEED_0000000");
-        let prev_hash = ledger.entries[0].entry_hash;
-        let forged_hash = SignedLedgerEntry::compute_entry_hash(
-            2,
-            105,
-            "peer-1",
-            "COSIGN_ALLOW",
-            "Attacker rewrote history",
-            &prev_hash,
+        assert_eq!(
+            ledger
+                .verify_integrity_with_pubkey(&external_pinned_pubkey)
+                .unwrap(),
+            2
         );
-        ledger.entries[1].decision = "COSIGN_ALLOW".to_string();
-        ledger.entries[1].detail = "Attacker rewrote history".to_string();
-        ledger.entries[1].entry_hash = forged_hash;
-        ledger.entries[1].sentinel_pubkey = fake_kp.public_key();
-        ledger.entries[1].sentinel_signature = fake_kp.sign(&forged_hash);
 
-        let err = ledger.verify_integrity().unwrap_err();
-        assert!(err.contains("Forged Sentinel public key at seq #2"));
+        // Suppose an attacker with disk write access rewrites the ENTIRE ledger from scratch
+        // using their own forged XMSS keypair:
+        let mut forged_ledger = SignedAuditLedger::new(*b"ATTACKER_FORGED_KEY_SEED_0000000");
+        forged_ledger.append(100, "peer-1", "COSIGN_ALLOW", "Attacker rewrote entry 1");
+        forged_ledger.append(105, "peer-1", "COSIGN_ALLOW", "Attacker rewrote entry 2");
+
+        // Verification against the EXTERNALLY pinned XMSS root rejects the forged chain!
+        let err = forged_ledger
+            .verify_integrity_with_pubkey(&external_pinned_pubkey)
+            .unwrap_err();
+        assert!(err.contains("Invalid XMSS signature against external pinned root"));
     }
 }

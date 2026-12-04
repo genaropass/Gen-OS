@@ -29,6 +29,7 @@ pub struct DefaultsSection {
     pub unknown_tool_taint_mask: u32,
     pub deny_paths: Vec<String>,
     pub safe_write_paths: Vec<String>,
+    pub trusted_resource_prefixes: Vec<String>,
 }
 
 impl Default for DefaultsSection {
@@ -38,6 +39,7 @@ impl Default for DefaultsSection {
             unknown_tool_taint_mask: TaintMask::TOOL_OUTPUT,
             deny_paths: Vec::new(),
             safe_write_paths: Vec::new(),
+            trusted_resource_prefixes: Vec::new(),
         }
     }
 }
@@ -179,6 +181,10 @@ impl Policy {
                     }
                     "safe_write_paths" => {
                         policy.defaults.safe_write_paths = parse_string_array(val, line_no)?;
+                    }
+                    "trusted_resource_prefixes" => {
+                        policy.defaults.trusted_resource_prefixes =
+                            parse_string_array(val, line_no)?;
                     }
                     other => {
                         return Err(format!(

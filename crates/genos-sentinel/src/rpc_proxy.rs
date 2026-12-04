@@ -32,7 +32,91 @@ pub enum RpcInspectionVerdict {
 }
 
 /// Pure inspection function for any Ethereum JSON-RPC 2.0 HTTP request body.
+/// Supports both single JSON-RPC objects `{...}` and batched arrays `[{...}, {...}]` (fail-closed).
 pub fn inspect_eth_jsonrpc_body(body: &str) -> RpcInspectionVerdict {
+    let trimmed = body.trim();
+    if trimmed.starts_with('[') {
+        let elements = match split_top_level_json_array(trimmed) {
+            Ok(items) if !items.is_empty() => items,
+            Ok(_) => {
+                return RpcInspectionVerdict::Block {
+                    reason: "Fail-closed: empty JSON-RPC batch array".to_string(),
+                };
+            }
+            Err(e) => {
+                return RpcInspectionVerdict::Block {
+                    reason: format!("Fail-closed: malformed JSON-RPC batch ({})", e),
+                };
+            }
+        };
+        for item in elements {
+            if let RpcInspectionVerdict::Block { reason } = inspect_single_eth_jsonrpc(&item) {
+                return RpcInspectionVerdict::Block {
+                    reason: format!("Batch item blocked: {}", reason),
+                };
+            }
+        }
+        return RpcInspectionVerdict::AllowForward;
+    }
+
+    inspect_single_eth_jsonrpc(trimmed)
+}
+
+fn split_top_level_json_array(input: &str) -> Result<Vec<String>, String> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return Err("Expected '['".to_string());
+    }
+    let mut items = Vec::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut item_start: Option<usize> = None;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' | b'{' => {
+                if depth == 1 && item_start.is_none() {
+                    item_start = Some(idx);
+                }
+                depth += 1;
+            }
+            b']' | b'}' => {
+                depth -= 1;
+                if depth == 1 && b == b'}' {
+                    if let Some(start) = item_start.take() {
+                        items.push(input[start..=idx].to_string());
+                    }
+                } else if depth == 0 && b == b']' {
+                    if let Some(start) = item_start.take() {
+                        let tail = input[start..idx].trim();
+                        if !tail.is_empty() {
+                            items.push(tail.to_string());
+                        }
+                    }
+                    return Ok(items);
+                } else if depth < 0 {
+                    return Err("Unbalanced JSON brackets".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("Unterminated JSON array".to_string())
+}
+
+fn inspect_single_eth_jsonrpc(body: &str) -> RpcInspectionVerdict {
     let method = match extract_method(body) {
         Some(m) => m,
         None => return RpcInspectionVerdict::AllowForward,
@@ -386,8 +470,18 @@ mod tests {
         assert!(r3.contains("DELEGATECALL"));
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 
-        // 6. Signed audit ledger recorded both blocked attacks cryptographically
+        // 6. Batch smuggling attack: `[eth_blockNumber, eth_sendRawTransaction(EIP-7702)]` -> ENTIRE BATCH BLOCKED!
+        let smuggled_batch = format!(
+            r#"[{{"jsonrpc":"2.0","id":10,"method":"eth_blockNumber","params":[]}},{}]"#,
+            bad_tx_req
+        );
+        let r4 = post_rpc(&proxy_addr, &smuggled_batch);
+        assert!(r4.contains("-32001"));
+        assert!(r4.contains("Batch item blocked"));
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // 7. Signed audit ledger recorded all 3 blocked attacks cryptographically
         let verified = ledger.lock().unwrap().verify_integrity().unwrap();
-        assert_eq!(verified, 2);
+        assert_eq!(verified, 3);
     }
 }

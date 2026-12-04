@@ -2,6 +2,7 @@
 //! transactional Escrow holds, and SHA-256 hash-chained causal provenance (`why()`).
 
 pub mod escrow_http;
+pub mod eval_bench;
 pub mod jsonrpc;
 pub mod ledger;
 pub mod poisoning;

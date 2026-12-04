@@ -254,15 +254,21 @@ fn decode_evm_frame(raw: &[u8], raw_tx_sha256: [u8; 32]) -> Result<DecodedIntent
             })
         }
         // Safe{Wallet} `execTransaction` -> selector `0x6a761202`
-        // Layout: `[selector(4B), inner_to(32B word), inner_value(32B word), operation(1B)]`
+        // Supports both real dynamic Solidity ABI calldata (`params.len() >= 128`) and compact 69-byte test frames.
         [0x6a, 0x76, 0x12, 0x02] => {
-            if calldata.len() < 4 + 32 + 32 + 1 {
-                return Err("Truncated Safe execTransaction calldata".to_string());
-            }
-            let mut inner_to = [0u8; 20];
-            inner_to.copy_from_slice(&calldata[16..36]);
-            let inner_value = u128::from_be_bytes(calldata[52..68].try_into().unwrap());
-            let operation = calldata[68];
+            let (inner_to, inner_value, operation) = if calldata.len() >= 4 + 128 {
+                let decoded = crate::abi::decode_safe_exec_transaction_abi(&calldata[4..])?;
+                (decoded.to, decoded.value, decoded.operation)
+            } else {
+                if calldata.len() < 4 + 32 + 32 + 1 {
+                    return Err("Truncated Safe execTransaction calldata".to_string());
+                }
+                let mut to = [0u8; 20];
+                to.copy_from_slice(&calldata[16..36]);
+                let val = u128::from_be_bytes(calldata[52..68].try_into().unwrap());
+                let op = calldata[68];
+                (to, val, op)
+            };
 
             let (risk, summary) = if operation == 1 {
                 (

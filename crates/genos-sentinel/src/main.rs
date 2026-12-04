@@ -6,6 +6,7 @@
 use std::env;
 use std::sync::{Arc, Mutex};
 
+use genos_sentinel::abi::{compute_safe_tx_hashes, SafeTxParams};
 use genos_sentinel::rpc_proxy::{bind_eth_rpc_proxy, serve_eth_rpc_proxy};
 use genos_sentinel::sentinel::{run_all_redteam_scenarios, SignedAuditLedger};
 use genos_sentinel::txdecode::{
@@ -155,9 +156,8 @@ fn main() {
                     _ => i += 1,
                 }
             }
-            let ledger = Arc::new(Mutex::new(SignedAuditLedger::new(
-                *b"GENOS_SENTINEL_LIVE_RPC_SEED_26!",
-            )));
+            let seed = load_runtime_seed_from_env_or_entropy();
+            let ledger = Arc::new(Mutex::new(SignedAuditLedger::new(seed)));
             match bind_eth_rpc_proxy(&listen, upstream.clone(), Arc::clone(&ledger)) {
                 Ok((bound, listener)) => {
                     println!("================================================================================");
@@ -174,12 +174,85 @@ fn main() {
                 }
             }
         }
+        "safe-hash" => {
+            let mut chain_id: u64 = 1;
+            let mut safe_hex = String::new();
+            let mut json_str = String::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--chain-id" if i + 1 < args.len() => {
+                        chain_id = args[i + 1].parse::<u64>().unwrap_or(1);
+                        i += 2;
+                    }
+                    "--safe" if i + 1 < args.len() => {
+                        safe_hex = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--json" if i + 1 < args.len() => {
+                        json_str = args[i + 1].clone();
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            if safe_hex.is_empty() || json_str.is_empty() {
+                eprintln!("Usage: genos-sentinel safe-hash --chain-id <id> --safe <0xSafeAddr> --json '<json>'");
+                std::process::exit(2);
+            }
+            let safe_vec = parse_hex(&safe_hex).unwrap_or_else(|e| {
+                eprintln!("[genos-sentinel] Invalid --safe address: {}", e);
+                std::process::exit(1);
+            });
+            if safe_vec.len() != 20 {
+                eprintln!("[genos-sentinel] --safe must be 20 bytes");
+                std::process::exit(1);
+            }
+            let mut safe_address = [0u8; 20];
+            safe_address.copy_from_slice(&safe_vec);
+
+            let intent = audit_safe_tx_json(&json_str).unwrap_or_else(|e| {
+                eprintln!("[genos-sentinel] Invalid SafeTx JSON: {}", e);
+                std::process::exit(1);
+            });
+            let op = match intent.op_kind {
+                genos_sentinel::txdecode::OperationKind::SafeExecTransaction { operation } => operation,
+                _ => 0,
+            };
+            let hashes = compute_safe_tx_hashes(&SafeTxParams {
+                chain_id,
+                safe_address,
+                to: intent.recipient,
+                value: intent.amount,
+                data: Vec::new(),
+                operation: op,
+                safe_tx_gas: 0,
+                base_gas: 0,
+                gas_price: 0,
+                gas_token: [0u8; 20],
+                refund_receiver: [0u8; 20],
+                nonce: 0,
+            });
+            let fmt_hex = |b: &[u8; 32]| -> String {
+                b.iter().map(|x| format!("{:02x}", x)).collect()
+            };
+            println!("[genos-sentinel] GNOSIS SAFE EIP-712 HARDWARE VERIFICATION");
+            println!("  ├── Safe (EIP-55)    : {}", causal_core::keccak::to_eip55_checksum(&safe_address));
+            println!("  ├── domainSeparator  : 0x{}", fmt_hex(&hashes.domain_separator));
+            println!("  ├── safeTxStructHash : 0x{}", fmt_hex(&hashes.safe_tx_struct_hash));
+            println!("  ├── safeTxHash       : 0x{}", fmt_hex(&hashes.safe_tx_hash));
+            println!("  └── Risk / Summary   : {:?} | {}", intent.risk, intent.summary);
+            if intent.risk == RiskLevel::Forbidden {
+                std::process::exit(1);
+            }
+        }
         "--help" | "-h" => {
             println!("Usage:");
             println!("  genos-sentinel redteam");
             println!("  genos-sentinel proxy --listen 127.0.0.1:8545 --upstream 127.0.0.1:8546");
             println!("  genos-sentinel inspect-tx --chain <eth|btc> --raw <0x...>");
             println!("  genos-sentinel verify-safe-tx --json '<json>'");
+            println!("  genos-sentinel safe-hash --chain-id <id> --safe <0x...> --json '<json>'");
         }
         other => {
             eprintln!(
@@ -189,4 +262,25 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+fn load_runtime_seed_from_env_or_entropy() -> [u8; 32] {
+    if let Ok(hex_seed) = env::var("GENOS_SENTINEL_SEED_HEX") {
+        if let Ok(bytes) = parse_hex(&hex_seed) {
+            if bytes.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                return arr;
+            }
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let mut buf = [0u8; 20];
+    buf[0..16].copy_from_slice(&nanos.to_le_bytes());
+    buf[16..20].copy_from_slice(&pid.to_le_bytes());
+    causal_core::hash::sha256(&buf)
 }

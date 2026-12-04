@@ -107,6 +107,7 @@ impl SecurityLabel {
 }
 
 pub mod hash;
+pub mod keccak;
 pub mod pqc;
 
 pub use pqc::{

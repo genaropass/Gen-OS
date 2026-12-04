@@ -42,6 +42,7 @@ pub enum PolicyVerdict {
 /// Configurable custody policy for GenOS Sentinel.
 pub struct CustodyPolicy {
     pub whitelisted_destinations: BTreeSet<[u8; 20]>,
+    pub allowed_eip7702_delegates: BTreeSet<(u64, [u8; 20])>,
     pub chain_limits: BTreeMap<ChainId, ChainLimits>,
     pub circuit_state: CircuitState,
     outflow_history: Vec<(u64, ChainId, u128)>,
@@ -51,9 +52,17 @@ impl CustodyPolicy {
     pub fn new() -> Self {
         Self {
             whitelisted_destinations: BTreeSet::new(),
+            allowed_eip7702_delegates: BTreeSet::new(),
             chain_limits: BTreeMap::new(),
             circuit_state: CircuitState::Armed,
             outflow_history: Vec::new(),
+        }
+    }
+
+    pub fn allow_eip7702_delegate(&mut self, chain_id: u64, delegate_contract: [u8; 20]) {
+        if chain_id != 0 {
+            self.allowed_eip7702_delegates
+                .insert((chain_id, delegate_contract));
         }
     }
 
@@ -113,8 +122,26 @@ impl CustodyPolicy {
         }
 
         // 2. Forbidden operation kinds (EIP-7702 SetCode, Safe DELEGATECALL, UI Spoof, Unlimited Approve)
-        // immediately trip the global Circuit Breaker!
+        // immediately trip the global Circuit Breaker, EXCEPT explicitly allowlisted non-zero chainId EIP-7702 delegates.
         if intent.risk == RiskLevel::Forbidden {
+            if let crate::txdecode::OperationKind::Eip7702SetCodeDelegation {
+                auth_chain_id,
+                delegate_code_address,
+            } = intent.op_kind
+            {
+                if auth_chain_id != 0
+                    && self
+                        .allowed_eip7702_delegates
+                        .contains(&(auth_chain_id, delegate_code_address))
+                {
+                    return PolicyVerdict::HoldForQuorum {
+                        reason: format!(
+                            "Allowlisted EIP-7702 delegate on chain_id={} requires M-of-N quorum",
+                            auth_chain_id
+                        ),
+                    };
+                }
+            }
             let reason = format!("Forbidden operation blocked: {}", intent.summary);
             self.trip_circuit_breaker(reason.clone(), now_secs);
             return PolicyVerdict::RejectAndFreeze { reason };

@@ -59,4 +59,22 @@ fn test_cli_redteam_and_inspect_rlp_and_safe_json() {
     assert!(out_safe_ok.status.success());
     let stdout_so = String::from_utf8_lossy(&out_safe_ok.stdout);
     assert!(stdout_so.contains("VERDICT: SAFE CALL VERIFIED"));
+
+    // 5. `genos-sentinel safe-hash` computes official Keccak-256 EIP-712 safeTxHash for hardware verification
+    let out_hash = Command::new(sentinel_bin())
+        .args([
+            "safe-hash",
+            "--chain-id",
+            "1",
+            "--safe",
+            "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+            "--json",
+            good_safe,
+        ])
+        .output()
+        .expect("run safe-hash");
+    assert!(out_hash.status.success());
+    let stdout_hash = String::from_utf8_lossy(&out_hash.stdout);
+    assert!(stdout_hash.contains("safeTxHash       : 0x"));
+    assert!(stdout_hash.contains("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"));
 }

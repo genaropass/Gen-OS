@@ -5,8 +5,8 @@
 [![CI](https://github.com/genaropass/Gen-OS/actions/workflows/ci.yml/badge.svg)](https://github.com/genaropass/Gen-OS/actions/workflows/ci.yml)
 [![Rust 1.99.0 Stable](https://img.shields.io/badge/Rust-1.99.0_Stable-orange?logo=rust)](https://www.rust-lang.org/)
 [![Zero External Dependencies](https://img.shields.io/badge/Dependencies-0_crates.io-brightgreen)](#architecture-one-no_std-core-three-execution-engines)
-[![Tests](https://img.shields.io/badge/Tests-103%2F103_Passing-success)](docs/EVIDENCIA.md)
-[![PQC](https://img.shields.io/badge/PQC-XMSS_%2B_WOTS%2B-blueviolet)](#architecture-one-no_std-core-three-execution-engines)
+[![Tests](https://img.shields.io/badge/Tests-108%2F108_Passing-success)](docs/EVIDENCIA.md)
+[![PQC](https://img.shields.io/badge/PQC-XMSS_%2B_WOTS-blueviolet)](#architecture-one-no_std-core-three-execution-engines)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 *Created by **Genaro Agustín Passero** · 100% Pure Stable Rust · Zero third-party `crates.io` supply-chain dependencies*
@@ -160,31 +160,40 @@ Output of `genos-guard why 5`:
 
 | Component | Description | Status |
 |---|---|---|
-| `genos-guard` | MCP JSON-RPC 2.0 stdio proxy, anti-Tool-Poisoning & Rug-Pull SHA-256 pinning (`genos-tools.lock`), TOML policy (`deny_paths`, `safe_write_paths`), DLP secret scanner, DIFC session taint, `127.0.0.1` Escrow UI + CLI, SHA-256 JSONL ledger (`why`, `verify`) | ✅ **17 unit & E2E tests** |
-| `genos-sentinel` | **Ring 1 Shield** (CIDR IP allowlist, signed binary manifests, signed peer envelopes + anti-replay nonces) + **Ring 2 Sentinel** (RLP & ABI decoder for EIP-7702 `0x04`, Safe `DELEGATECALL`, BTC PSBT; velocity circuit breaker; M-of-N quorum; signed ledger) + **East-West A2A XMSS Firewall** | ✅ **10 unit, CLI & Red-Team tests** |
+| `genos-guard` | MCP JSON-RPC 2.0 stdio proxy (`tools/call`, `resources/read`, `prompts/get`, `sampling`, batches), anti-Tool-Poisoning & Rug-Pull SHA-256 pinning, canonical path normalization, DLP secret scanner, DIFC session taint, Escrow UI + CLI, AgentDojo-style `eval` | ✅ **19 unit & E2E tests** |
+| `genos-sentinel` | **Ring 1 Shield** (CIDR IP allowlist, signed binary manifests, signed peer envelopes + anti-replay nonces) + **Ring 2 Sentinel** (Keccak-256, Ethereum RLP, dynamic Solidity ABI, official GnosisSafe EIP-712 `safeTxHash`, EIP-7702 allowlists, file-backed `fsync` XMSS signer, live ETH RPC proxy) + **East-West A2A XMSS Firewall** | ✅ **12 unit, CLI & Red-Team tests** |
 | `capability-engine` | Generational capabilities (`CapId(slot, generation)`), attenuation, cascading revocation, bounded `CSpace` | ✅ **4 tests** |
-| `causal-core` | Security labels, taint masks, Merkle-DAG causal ledger, `why()`, Merkle inclusion proofs, `EscrowManager`, FIPS 180-4 SHA-256 (NIST CAVP), **WOTS+ & Multi-Use XMSS-SHA256-W16** + Crypto-Agility traits | ✅ **20 tests** |
-| `agent-ipc` | DIFC labelled channels + 7 formal adversarial security tests | ✅ **11 tests** |
+| `causal-core` | Security labels, taint masks, Merkle-DAG causal ledger, `why()`, Merkle inclusion proofs, `EscrowManager`, FIPS 180-4 SHA-256 (NIST CAVP), Ethereum **Keccak-256**, **WOTS (`w=16`) & Multi-Use XMSS-SHA256-W16** | ✅ **22 tests** |
+| `agent-ipc` | DIFC labelled channels + 7 adversarial security tests | ✅ **11 tests** |
 | `agent-runtime` | Multiverse transactions (`BranchFs` + `EscrowManager`) + offline LLM/MCP harness | ✅ **17 tests** |
 | `agent-scheduler` | SchedCP priority + EDF deadline + Causal Priority Inheritance ($JFI = 0.9996$) | ✅ **6 tests** |
 | `agent-vm` | Deterministic bytecode VM + custom Ring 3 WASM interpreter with gas metering | ✅ **11 tests** |
 | `semantic-fs` | Copy-on-Write branches, 32-D cosine search, crash-consistent WAL | ✅ **6 tests** |
 | `kernel/` | Bare-metal x86-64 UEFI microkernel (Limine 8.7.0, PML4, Ring 3 `SYSCALL`/`SYSRET`, `SMEP`/`SMAP`/`UMIP`, VirtIO-Blk) | 🔬 **Research prototype** |
 
-All **102 automated tests** and the $N=10$ release benchmark numbers (measured on an AMD Ryzen 9 3900X 12-Core / 24-Thread processor) are recorded with raw output in [`docs/EVIDENCIA.md`](docs/EVIDENCIA.md).
+All **108 automated tests** and the $N=10$ release benchmark numbers (measured on an AMD Ryzen 9 3900X 12-Core / 24-Thread processor) are recorded with raw output in [`docs/EVIDENCIA.md`](docs/EVIDENCIA.md).
+
+---
+
+## Known Limitations & Threat Boundaries (Engineering Transparency)
+
+1. **Session-Level Taint (Conservative DIFC):** `genos-guard` tracks taint at the MCP session level rather than per-LLM-token or per-variable. While `safe_write_paths` (with canonical lexical path normalization) reduces alert fatigue for scratch drafts, mutating calls outside safe prefixes require human approval until `genos-guard reset`.
+2. **Cryptographic Primitives & External Audits:** `causal-core::hash` (SHA-256) and `causal-core::keccak` (Keccak-256) are verified against NIST CAVP and official Ethereum vectors, respectively. However, `causal-core::pqc` implements custom hash-based WOTS (`w=16`) and stateful `XMSS-SHA256-W16` (using domain-separated SHA-256 rather than byte-for-byte RFC 8391 bitmasks) and has **not** undergone a third-party cryptographic audit.
+3. **Ethereum vs. Simulated Formats:** Ethereum RLP (`0x02`, `0x04`), dynamic Solidity ABI (`execTransaction`), and GnosisSafe v1.3/v1.4 EIP-712 `safeTxHash` follow Mainnet specifications. The Bitcoin `PSBT` frame and `genos-sentinel redteam` simulations use simplified internal test frames for deterministic CI replay; on-chain enforcement requires integrating `SentinelCoSignature` into an off-chain MPC/signer policy gate (blockchains do not natively verify WOTS/XMSS).
+4. **Localhost HTTP Proxy Transport:** `genos-sentinel proxy` speaks plaintext HTTP/1.1 JSON-RPC on `127.0.0.1` to local nodes (`anvil`/`geth`) or a local TLS terminator (`caddy`/`stunnel` for remote HTTPS RPCs).
 
 ---
 
 ## Workspace Commands
 
 ```powershell
-cargo test --workspace                 # Run all 102 unit, integration & red-team tests
+cargo test --workspace                 # Run all 108 unit, integration & red-team tests
+cargo run -p genos-guard --bin genos-guard -- eval  # Run 25-scenario AgentDojo-style ASR vs. Utility eval
 cargo run -p genos-sentinel -- redteam # Run 5-scenario Lazarus/Binance/Bybit/A2A red-team suite
+cargo run -p genos-sentinel -- safe-hash --chain-id 1 --safe 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed --json '{"to":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","value":5000,"operation":0}'
 cargo run --release -p xtask -- bench  # Run statistical N=10 release microbenchmarks
 cargo xtask doctor                     # Toolchain / Limine UEFI / QEMU diagnostic
 cargo xtask build                      # Build bare-metal kernel + UEFI ESP
-cargo xtask demo                       # Run 5-pillar interactive kernel simulation
-cargo xtask shell                      # Interactive operator shell
 ```
 
 ## Documentation & Research
