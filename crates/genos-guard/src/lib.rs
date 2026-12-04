@@ -4,6 +4,7 @@
 pub mod escrow_http;
 pub mod jsonrpc;
 pub mod ledger;
+pub mod poisoning;
 pub mod policy;
 pub mod proxy;
 pub mod session;

@@ -15,6 +15,7 @@ use causal_core::{BranchId, EffectId, EscrowManager};
 
 use crate::jsonrpc::{parse_json, JsonValue};
 use crate::ledger::{bytes_to_hex, explain_why_tree, LedgerWriter};
+use crate::poisoning::ToolManifestLock;
 use crate::policy::{mask_to_names, Policy};
 use crate::session::Session;
 
@@ -35,6 +36,7 @@ pub struct GuardRuntimeState {
     pub session: Session,
     pub escrow: EscrowManager,
     pub ledger: LedgerWriter,
+    pub tool_lock: ToolManifestLock,
     pub next_branch_id: u32,
     pub pending: BTreeMap<u32, PendingEscrowItem>,
     pub inflight_calls: BTreeMap<String, (String, u64)>,
@@ -43,11 +45,14 @@ pub struct GuardRuntimeState {
 impl GuardRuntimeState {
     pub fn new(policy: Policy) -> Result<Self, String> {
         let ledger = LedgerWriter::open(&policy.guard.ledger_path)?;
+        let lock_path = policy.guard.ledger_path.with_file_name("genos-tools.lock");
+        let tool_lock = ToolManifestLock::load_or_empty(&lock_path);
         Ok(Self {
             policy,
             session: Session::new(),
             escrow: EscrowManager::new(),
             ledger,
+            tool_lock,
             next_branch_id: 1,
             pending: BTreeMap::new(),
             inflight_calls: BTreeMap::new(),

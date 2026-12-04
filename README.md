@@ -1,13 +1,18 @@
 # GenOS 🛡️🦀
 
-**Zero-Trust Capability, DIFC & Transactional Escrow Kernel for AI Agents (`genos-guard`) and High-Security Custody Infrastructure (`genos-sentinel`).**
+**Zero-Trust Capability, DIFC & Transactional Escrow Kernel for AI Agents (`genos-guard`) and High-Security Custody / A2A Infrastructure (`genos-sentinel`).**
 
 [![Rust 1.99.0 Stable](https://img.shields.io/badge/Rust-1.99.0_Stable-orange?logo=rust)](https://www.rust-lang.org/)
-[![Zero External Dependencies](https://img.shields.io/badge/Dependencies-0_crates.io-brightgreen)](#architecture)
-[![Tests](https://img.shields.io/badge/Tests-96%2F96_Passing-success)](docs/EVIDENCIA.md)
+[![Zero External Dependencies](https://img.shields.io/badge/Dependencies-0_crates.io-brightgreen)](#architecture-one-no_std-core-three-execution-engines)
+[![Tests](https://img.shields.io/badge/Tests-102%2F102_Passing-success)](docs/EVIDENCIA.md)
+[![PQC](https://img.shields.io/badge/PQC-XMSS_%2B_WOTS%2B-blueviolet)](#architecture-one-no_std-core-three-execution-engines)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 *Created by **Genaro Agustín Passero** · 100% Pure Stable Rust · Zero third-party `crates.io` supply-chain dependencies*
+
+<p align="center">
+  <img src="docs/assets/genos-banner.svg" alt="GenOS v0.3.0 Live Defense Banner" width="900"/>
+</p>
 
 ---
 
@@ -49,16 +54,18 @@ Instead of probabilistic "AI guardrails" or trusting web UIs, **GenOS** enforces
 
 ### 1. `genos-guard` (`crates/genos-guard`) — Causal Firewall & MCP Proxy for AI Agents
 Sits transparently over `stdio` between **Antigravity, Claude Desktop, or Cursor** and any MCP server:
+- **Anti-MCP Tool Poisoning & Rug-Pull Pinning (`poisoning.rs`):** Inspects `tools/list` responses for hidden prompt-injection directives (`<IMPORTANT>`, `~/.ssh`, invisible/bidi Unicode `U+200B`/`U+202E`) and pins each tool's canonical SHA-256 schema hash in `genos-tools.lock` to catch silent mid-session rug pulls.
 - **DIFC Taint Tracking:** The moment an agent reads untrusted external data (`fetch_url`, emails, issues), the session is tagged `WEB_UNTRUSTED` and its Biba integrity drops (`100 -> 10`).
-- **DLP Secret Prevention & Scoped Paths:** Automatically blocks outbound exfiltration of private keys (`PEM`, `sk-proj-*`, `AKIA*`) and sensitive paths (`deny_paths = [".env", ".ssh/id_rsa"]`) even in clean sessions, while allowing friction-free draft writes in `safe_write_paths = ["scratch/", "tmp/"]`.
+- **DLP Secret Prevention & Scoped Paths:** Automatically blocks outbound exfiltration of private keys (`0x` 256-bit hex, `PEM`, `sk-proj-*`, `AKIA*`, `ghp_*`) and sensitive paths (`deny_paths = [".env", ".ssh/id_rsa"]`) even in clean sessions, while allowing friction-free draft writes in `safe_write_paths = ["scratch/", "tmp/"]`.
 - **Localhost Escrow Queue (`127.0.0.1:7878`):** Holds mutating calls from tainted sessions in `EscrowManager` until approved or aborted in $O(1)$ via the dark-mode web UI or CLI.
 - **Forensic Provenance (`genos-guard why <seq>`):** Prints the exact causal tree showing which untrusted input triggered a held tool call.
 
-### 2. `genos-sentinel` (`crates/genos-sentinel`) — Dual-Ring Zero-Trust Perimeter & Custody Co-Signer
-Built to neutralize **DPRK / Lazarus / TraderTraitor** attack chains:
+### 2. `genos-sentinel` (`crates/genos-sentinel`) — Dual-Ring Zero-Trust Perimeter, A2A Firewall & Custody Co-Signer
+Built to neutralize **DPRK / Lazarus / TraderTraitor** attack chains and **East-West Agent-to-Agent (A2A)** lateral movement:
 - **Ring 1 — GenOS Shield (`shield.rs`):** Enforces per-peer **IPv4/CIDR allowlists**, **cryptographically signed binary manifests** (`SignedBinaryManifest`), and **WOTS+ signed request envelopes** (`SignedPeerEnvelope`) with strictly monotonic anti-replay nonces.
 - **Ring 2A — Independent RLP & Safe{Wallet} Decoder (`txdecode.rs`):** Parses raw Ethereum **RLP** transactions (`0x02` EIP-1559, `0x04` EIP-7702 SetCode delegations), **Safe{Wallet} EIP-712 JSON / `execTransaction`** (`operation = 1` `DELEGATECALL`), ERC-20 unlimited approvals, and Bitcoin PSBTs—**never trusting the frontend UI**.
 - **Ring 2B/2C — Velocity Circuit Breaker & M-of-N Hardware Quorum (`policy.rs`, `quorum.rs`):** Tracks sliding-window 1-hour outflows per chain, enforces role separation (anti-self-approval), and **automatically freezes all chains (`CircuitState::Frozen`)** on any forbidden opcode or velocity breach.
+- **East-West A2A XMSS Firewall (`a2a.rs`):** Verifies multi-use **XMSS-SHA256-W16** post-quantum signatures on `SignedAgentCard` (`/.well-known/agent.json`) and enforces Biba/DIFC taint isolation across horizontal agent hops.
 
 ### 3. `genos-kernel` (`kernel/`) — Bare-Metal x86-64 UEFI Microkernel
 A `#![no_std]` Rust microkernel booting via Limine 8.7.0 UEFI with 4-level paging (`PML4`), hardware Ring 0 / Ring 3 isolation (`SYSCALL`/`SYSRET`, `SMEP`, `SMAP`, `UMIP`), and VirtIO-Blk persistence.
@@ -139,10 +146,10 @@ Output of `genos-guard why 5`:
 
 | Component | Description | Status |
 |---|---|---|
-| `genos-guard` | MCP JSON-RPC 2.0 stdio proxy, TOML policy (`deny_paths`, `safe_write_paths`), DLP secret scanner, DIFC session taint, `127.0.0.1` Escrow UI + CLI, SHA-256 JSONL ledger (`why`, `verify`) | ✅ **15 unit & E2E tests** |
-| `genos-sentinel` | **Ring 1 Shield** (CIDR IP allowlist, signed binary manifests, signed peer envelopes + anti-replay nonces) + **Ring 2 Sentinel** (RLP & ABI decoder for EIP-7702 `0x04`, Safe `DELEGATECALL`, BTC PSBT; velocity circuit breaker; M-of-N quorum; signed ledger) | ✅ **8 unit & Red-Team tests** |
+| `genos-guard` | MCP JSON-RPC 2.0 stdio proxy, anti-Tool-Poisoning & Rug-Pull SHA-256 pinning (`genos-tools.lock`), TOML policy (`deny_paths`, `safe_write_paths`), DLP secret scanner, DIFC session taint, `127.0.0.1` Escrow UI + CLI, SHA-256 JSONL ledger (`why`, `verify`) | ✅ **17 unit & E2E tests** |
+| `genos-sentinel` | **Ring 1 Shield** (CIDR IP allowlist, signed binary manifests, signed peer envelopes + anti-replay nonces) + **Ring 2 Sentinel** (RLP & ABI decoder for EIP-7702 `0x04`, Safe `DELEGATECALL`, BTC PSBT; velocity circuit breaker; M-of-N quorum; signed ledger) + **East-West A2A XMSS Firewall** | ✅ **10 unit, CLI & Red-Team tests** |
 | `capability-engine` | Generational capabilities (`CapId(slot, generation)`), attenuation, cascading revocation, bounded `CSpace` | ✅ **4 tests** |
-| `causal-core` | Security labels, taint masks, Merkle-DAG causal ledger, `why()`, Merkle inclusion proofs, `EscrowManager`, FIPS 180-4 SHA-256 (NIST CAVP), WOTS+ signatures | ✅ **18 tests** |
+| `causal-core` | Security labels, taint masks, Merkle-DAG causal ledger, `why()`, Merkle inclusion proofs, `EscrowManager`, FIPS 180-4 SHA-256 (NIST CAVP), **WOTS+ & Multi-Use XMSS-SHA256-W16** + Crypto-Agility traits | ✅ **20 tests** |
 | `agent-ipc` | DIFC labelled channels + 7 formal adversarial security tests | ✅ **11 tests** |
 | `agent-runtime` | Multiverse transactions (`BranchFs` + `EscrowManager`) + offline LLM/MCP harness | ✅ **17 tests** |
 | `agent-scheduler` | SchedCP priority + EDF deadline + Causal Priority Inheritance ($JFI = 0.9996$) | ✅ **6 tests** |
@@ -150,15 +157,15 @@ Output of `genos-guard why 5`:
 | `semantic-fs` | Copy-on-Write branches, 32-D cosine search, crash-consistent WAL | ✅ **6 tests** |
 | `kernel/` | Bare-metal x86-64 UEFI microkernel (Limine 8.7.0, PML4, Ring 3 `SYSCALL`/`SYSRET`, `SMEP`/`SMAP`/`UMIP`, VirtIO-Blk) | 🔬 **Research prototype** |
 
-All **96 automated tests** and the $N=10$ release benchmark numbers (measured on an AMD Ryzen 9 3900X 12-Core / 24-Thread processor) are recorded with raw output in [`docs/EVIDENCIA.md`](docs/EVIDENCIA.md).
+All **102 automated tests** and the $N=10$ release benchmark numbers (measured on an AMD Ryzen 9 3900X 12-Core / 24-Thread processor) are recorded with raw output in [`docs/EVIDENCIA.md`](docs/EVIDENCIA.md).
 
 ---
 
 ## Workspace Commands
 
 ```powershell
-cargo test --workspace                 # Run all 96 unit, integration & red-team tests
-cargo run -p genos-sentinel -- redteam # Run Lazarus/Binance/Bybit red-team replay suite
+cargo test --workspace                 # Run all 102 unit, integration & red-team tests
+cargo run -p genos-sentinel -- redteam # Run 5-scenario Lazarus/Binance/Bybit/A2A red-team suite
 cargo run --release -p xtask -- bench  # Run statistical N=10 release microbenchmarks
 cargo xtask doctor                     # Toolchain / Limine UEFI / QEMU diagnostic
 cargo xtask build                      # Build bare-metal kernel + UEFI ESP

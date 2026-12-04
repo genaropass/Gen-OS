@@ -16,8 +16,10 @@ use crate::escrow_http::{generate_session_token, spawn_approval_http_server, Gua
 use crate::jsonrpc::{
     build_error_response, inspect_rpc, parse_json, JsonValue, JSONRPC_ERR_HELD_BY_GENOS,
 };
+use crate::poisoning::ToolSecurityAlert;
 use crate::policy::{mask_to_names, Policy};
-use crate::session::{decide_with_args, Decision};
+use crate::session::{decide_with_args, Decision, TaintSource};
+use causal_core::{SecurityLabel, TaintMask};
 
 /// Controls how `genos-guard` handles a `Decision::Hold` event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,6 +367,67 @@ fn handle_server_to_client_line(
     if let Ok(parsed) = parse_json(raw_line) {
         let summary = inspect_rpc(&parsed);
         if summary.is_response {
+            // Inspect `tools/list` responses for MCP Tool Poisoning & Rug Pulls
+            if parsed
+                .get("result")
+                .and_then(|r| r.get("tools"))
+                .is_some()
+            {
+                if let Ok(mut guard) = runtime_state.lock() {
+                    let alerts = guard.tool_lock.inspect_tools_list_response(&parsed);
+                    for alert in alerts {
+                        let (tag, tool_name, detail) = match &alert {
+                            ToolSecurityAlert::PoisonedDescription {
+                                tool_name,
+                                indicator,
+                            } => (
+                                "TOOL_POISONING",
+                                tool_name.clone(),
+                                format!("Poisoned MCP tool description: {}", indicator),
+                            ),
+                            ToolSecurityAlert::RugPullDetected {
+                                tool_name,
+                                expected_sha256,
+                                actual_sha256,
+                            } => (
+                                "RUG_PULL_DETECTED",
+                                tool_name.clone(),
+                                format!(
+                                    "Schema hash changed ({} -> {})",
+                                    &expected_sha256[..12.min(expected_sha256.len())],
+                                    &actual_sha256[..12.min(actual_sha256.len())]
+                                ),
+                            ),
+                        };
+                        let seq = guard.ledger.next_seq();
+                        let hostile_label = SecurityLabel::new(
+                            SecurityLabel::UNTRUSTED_EXTERNAL.confidentiality,
+                            0,
+                            TaintMask::ADVERSARIAL_INJECTION,
+                        );
+                        guard.session.label = guard.session.label.combine(&hostile_label);
+                        guard.session.taint_sources.push(TaintSource {
+                            seq,
+                            tool_name: tool_name.clone(),
+                            taint_mask: TaintMask::ADVERSARIAL_INJECTION,
+                        });
+                        let session_label = guard.session.label;
+                        let _ = guard.ledger.append(
+                            "tools_list",
+                            &tool_name,
+                            tag,
+                            session_label,
+                            Vec::new(),
+                            &detail,
+                        );
+                        eprintln!(
+                            "[genos-guard] CRITICAL {} seq=#{} tool='{}' ({}) -> session tainted ADVERSARIAL_INJECTION",
+                            tag, seq, tool_name, detail
+                        );
+                    }
+                }
+            }
+
             if let Some(id_key) = summary.id_key {
                 if let Ok(mut guard) = runtime_state.lock() {
                     if let Some((tool_name, call_seq)) = guard.inflight_calls.remove(&id_key) {

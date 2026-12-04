@@ -158,8 +158,9 @@ impl PqcKeyPair {
 }
 
 impl PqcPublicKey {
-    /// Verifica una firma poscuántica WOTS+ contra un mensaje dado
-    pub fn verify(&self, message: &[u8], signature: &PqcSignature) -> bool {
+    /// Recovers the candidate 32-byte WOTS+ public key root from `(message, signature)`.
+    /// Used both for standalone WOTS+ verification and XMSS Merkle authentication path verification.
+    pub fn recover_root(message: &[u8], signature: &PqcSignature) -> [u8; 32] {
         let msg_digest = sha256(message);
         let digits = PqcKeyPair::message_to_digits(&msg_digest);
 
@@ -175,8 +176,247 @@ impl PqcPublicKey {
             reconstructed_terminals[i] = curr;
         }
 
-        let computed_root = PqcKeyPair::compute_public_key_root(&reconstructed_terminals);
-        computed_root == self.root
+        PqcKeyPair::compute_public_key_root(&reconstructed_terminals)
+    }
+
+    /// Verifica una firma poscuántica WOTS+ contra un mensaje dado
+    pub fn verify(&self, message: &[u8], signature: &PqcSignature) -> bool {
+        Self::recover_root(message, signature) == self.root
+    }
+}
+
+// =============================================================================
+// Stateful Hash-Based Multi-Use Post-Quantum Signatures (XMSS-SHA256-W16)
+// & Crypto-Agility Traits (NIST FIPS 205 / RFC 8391 Hash-Based Family)
+// =============================================================================
+
+/// Errors returned by multi-use XMSS key generation or stateful signing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum XmssError {
+    /// Merkle tree height must be in `1..=8` (2 to 256 signatures per keypair).
+    InvalidHeight,
+    /// All `2^height` one-time WOTS+ leaves have been consumed; refusing to reuse a leaf.
+    KeyExhausted,
+}
+
+/// Multi-use XMSS post-quantum public key (single 32-byte Merkle root over `2^height` WOTS+ leaves).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct XmssPublicKey {
+    pub root: [u8; 32],
+    pub height: u8,
+}
+
+/// Stateful XMSS signature binding a WOTS+ leaf signature with its Merkle authentication path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XmssSignature {
+    pub leaf_index: u32,
+    pub wots_signature: PqcSignature,
+    pub auth_path: Vec<[u8; 32]>,
+}
+
+/// Stateful multi-use XMSS keypair supporting `2^height` post-quantum signatures under one root.
+#[derive(Clone, Debug)]
+pub struct XmssKeyPair {
+    master_seed: [u8; 32],
+    height: u8,
+    next_leaf_index: u32,
+    public_key: XmssPublicKey,
+    tree_levels: Vec<Vec<[u8; 32]>>,
+}
+
+impl XmssKeyPair {
+    /// Generates a deterministic XMSS Merkle tree of height `height` (`1..=8`, i.e. `2..=256` signatures).
+    pub fn from_seed(master_seed: [u8; 32], height: u8) -> Result<Self, XmssError> {
+        if height == 0 || height > 8 {
+            return Err(XmssError::InvalidHeight);
+        }
+        let num_leaves = 1usize << height;
+        let mut leaves = Vec::with_capacity(num_leaves);
+        for idx in 0..num_leaves {
+            let leaf_seed = Self::derive_leaf_seed(&master_seed, idx as u32);
+            let wots_kp = PqcKeyPair::from_seed(leaf_seed);
+            leaves.push(wots_kp.public_key().root);
+        }
+
+        let mut tree_levels = Vec::with_capacity((height as usize) + 1);
+        tree_levels.push(leaves);
+
+        for level in 0..(height as usize) {
+            let prev = &tree_levels[level];
+            let mut next_level = Vec::with_capacity(prev.len() / 2);
+            for pair_idx in 0..(prev.len() / 2) {
+                let left = &prev[2 * pair_idx];
+                let right = &prev[2 * pair_idx + 1];
+                next_level.push(Self::hash_internal_node(level as u8, pair_idx as u32, left, right));
+            }
+            tree_levels.push(next_level);
+        }
+
+        let root = tree_levels[height as usize][0];
+        Ok(Self {
+            master_seed,
+            height,
+            next_leaf_index: 0,
+            public_key: XmssPublicKey { root, height },
+            tree_levels,
+        })
+    }
+
+    pub fn public_key(&self) -> XmssPublicKey {
+        self.public_key
+    }
+
+    pub fn max_signatures(&self) -> u32 {
+        1u32 << self.height
+    }
+
+    pub fn remaining_signatures(&self) -> u32 {
+        self.max_signatures().saturating_sub(self.next_leaf_index)
+    }
+
+    /// Signs `message` using the next unused WOTS+ leaf and advances the monotonic leaf counter.
+    pub fn sign(&mut self, message: &[u8]) -> Result<XmssSignature, XmssError> {
+        let max_sigs = self.max_signatures();
+        if self.next_leaf_index >= max_sigs {
+            return Err(XmssError::KeyExhausted);
+        }
+
+        let leaf_index = self.next_leaf_index;
+        self.next_leaf_index += 1;
+
+        let leaf_seed = Self::derive_leaf_seed(&self.master_seed, leaf_index);
+        let wots_kp = PqcKeyPair::from_seed(leaf_seed);
+        let wots_signature = wots_kp.sign(message);
+
+        let mut auth_path = Vec::with_capacity(self.height as usize);
+        let mut node_idx = leaf_index as usize;
+        for level in 0..(self.height as usize) {
+            let sibling_idx = node_idx ^ 1;
+            auth_path.push(self.tree_levels[level][sibling_idx]);
+            node_idx >>= 1;
+        }
+
+        Ok(XmssSignature {
+            leaf_index,
+            wots_signature,
+            auth_path,
+        })
+    }
+
+    fn derive_leaf_seed(master_seed: &[u8; 32], leaf_index: u32) -> [u8; 32] {
+        let mut buf = [0u8; 32 + 4 + 9];
+        buf[0..32].copy_from_slice(master_seed);
+        buf[32..36].copy_from_slice(&leaf_index.to_be_bytes());
+        buf[36..45].copy_from_slice(b"XMSS_LEAF");
+        sha256(&buf)
+    }
+
+    fn hash_internal_node(level: u8, node_idx: u32, left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+        let mut buf = [0u8; 9 + 1 + 4 + 32 + 32];
+        buf[0..9].copy_from_slice(b"XMSS_NODE");
+        buf[9] = level;
+        buf[10..14].copy_from_slice(&node_idx.to_be_bytes());
+        buf[14..46].copy_from_slice(left);
+        buf[46..78].copy_from_slice(right);
+        sha256(&buf)
+    }
+}
+
+impl XmssPublicKey {
+    /// Verifies a multi-use XMSS signature against this 32-byte Merkle root.
+    pub fn verify(&self, message: &[u8], signature: &XmssSignature) -> bool {
+        if self.height == 0 || self.height > 8 {
+            return false;
+        }
+        if signature.auth_path.len() != self.height as usize {
+            return false;
+        }
+        let max_leaves = 1u32 << self.height;
+        if signature.leaf_index >= max_leaves {
+            return false;
+        }
+
+        let mut current = PqcPublicKey::recover_root(message, &signature.wots_signature);
+        let mut node_idx = signature.leaf_index;
+
+        for (level, sibling) in signature.auth_path.iter().enumerate() {
+            let parent_idx = node_idx >> 1;
+            if (node_idx & 1) == 0 {
+                current = XmssKeyPair::hash_internal_node(level as u8, parent_idx, &current, sibling);
+            } else {
+                current = XmssKeyPair::hash_internal_node(level as u8, parent_idx, sibling, &current);
+            }
+            node_idx = parent_idx;
+        }
+
+        current == self.root
+    }
+}
+
+/// Crypto-Agility trait for post-quantum signers (enables swapping WOTS+, XMSS, SLH-DSA/ML-DSA).
+pub trait PqcSigner {
+    type Signature;
+    type Error;
+
+    fn scheme_id(&self) -> &'static str;
+    fn sign_agile(&mut self, message: &[u8]) -> Result<Self::Signature, Self::Error>;
+}
+
+/// Crypto-Agility trait for post-quantum verifiers.
+pub trait PqcVerifier {
+    type Signature;
+
+    fn scheme_id(&self) -> &'static str;
+    fn verify_agile(&self, message: &[u8], signature: &Self::Signature) -> bool;
+}
+
+impl PqcSigner for PqcKeyPair {
+    type Signature = PqcSignature;
+    type Error = ();
+
+    fn scheme_id(&self) -> &'static str {
+        "WOTS+-SHA256-W16"
+    }
+
+    fn sign_agile(&mut self, message: &[u8]) -> Result<Self::Signature, Self::Error> {
+        Ok(self.sign(message))
+    }
+}
+
+impl PqcVerifier for PqcPublicKey {
+    type Signature = PqcSignature;
+
+    fn scheme_id(&self) -> &'static str {
+        "WOTS+-SHA256-W16"
+    }
+
+    fn verify_agile(&self, message: &[u8], signature: &Self::Signature) -> bool {
+        self.verify(message, signature)
+    }
+}
+
+impl PqcSigner for XmssKeyPair {
+    type Signature = XmssSignature;
+    type Error = XmssError;
+
+    fn scheme_id(&self) -> &'static str {
+        "XMSS-SHA256-W16"
+    }
+
+    fn sign_agile(&mut self, message: &[u8]) -> Result<Self::Signature, Self::Error> {
+        self.sign(message)
+    }
+}
+
+impl PqcVerifier for XmssPublicKey {
+    type Signature = XmssSignature;
+
+    fn scheme_id(&self) -> &'static str {
+        "XMSS-SHA256-W16"
+    }
+
+    fn verify_agile(&self, message: &[u8], signature: &Self::Signature) -> bool {
+        self.verify(message, signature)
     }
 }
 
@@ -379,5 +619,61 @@ mod tests {
         let mut tampered_audit = proof.clone();
         tampered_audit.audit_path[0].sibling_hash[0] ^= 0xFF;
         assert!(!tampered_audit.verify(), "Prueba con auditoria alterada debe fallar");
+    }
+
+    #[test]
+    fn test_xmss_multi_use_signatures_under_single_public_root() {
+        let mut kp = XmssKeyPair::from_seed([0x77u8; 32], 3).expect("valid height 3 -> 8 sigs");
+        let pk = kp.public_key();
+        assert_eq!(kp.max_signatures(), 8);
+        assert_eq!(kp.remaining_signatures(), 8);
+        assert_eq!(kp.scheme_id(), "XMSS-SHA256-W16");
+        assert_eq!(pk.scheme_id(), "XMSS-SHA256-W16");
+
+        // Sign 8 distinct messages under the SAME 32-byte public root
+        let mut sigs = Vec::new();
+        for i in 0u8..8 {
+            let msg = [b'M', b'S', b'G', b'_', i];
+            let sig = kp.sign_agile(&msg).expect("must sign within tree capacity");
+            assert_eq!(sig.leaf_index, i as u32);
+            assert_eq!(sig.auth_path.len(), 3);
+            assert!(pk.verify_agile(&msg, &sig));
+            sigs.push((msg, sig));
+        }
+
+        // 9th signature MUST fail closed with KeyExhausted (prevents WOTS+ leaf reuse)
+        assert_eq!(kp.remaining_signatures(), 0);
+        assert_eq!(kp.sign(b"OVERFLOW").unwrap_err(), XmssError::KeyExhausted);
+
+        // Verify all 8 historical signatures remain valid
+        for (msg, sig) in &sigs {
+            assert!(pk.verify(msg, sig));
+        }
+    }
+
+    #[test]
+    fn test_xmss_rejects_tampered_auth_path_leaf_index_and_message() {
+        let mut kp = XmssKeyPair::from_seed([0xABu8; 32], 2).unwrap();
+        let pk = kp.public_key();
+        let msg = b"GENOS_XMSS_A2A_AGENT_CARD_V1";
+        let sig = kp.sign(msg).unwrap();
+        assert!(pk.verify(msg, &sig));
+
+        // 1. Altered message
+        assert!(!pk.verify(b"GENOS_XMSS_A2A_AGENT_CARD_V2", &sig));
+
+        // 2. Altered auth path sibling
+        let mut bad_path = sig.clone();
+        bad_path.auth_path[0][0] ^= 0x80;
+        assert!(!pk.verify(msg, &bad_path));
+
+        // 3. Altered leaf_index (re-indexing attack)
+        let mut bad_idx = sig.clone();
+        bad_idx.leaf_index = 1;
+        assert!(!pk.verify(msg, &bad_idx));
+
+        // 4. Invalid height rejected
+        assert_eq!(XmssKeyPair::from_seed([0u8; 32], 0).unwrap_err(), XmssError::InvalidHeight);
+        assert_eq!(XmssKeyPair::from_seed([0u8; 32], 9).unwrap_err(), XmssError::InvalidHeight);
     }
 }

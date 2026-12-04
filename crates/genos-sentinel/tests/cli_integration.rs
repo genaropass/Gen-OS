@@ -26,7 +26,7 @@ fn test_cli_redteam_and_inspect_rlp_and_safe_json() {
         .expect("run redteam");
     assert!(out_redteam.status.success());
     let stdout_rt = String::from_utf8_lossy(&out_redteam.stdout);
-    assert!(stdout_rt.contains("ALL 4 ADVERSARIAL SCENARIOS CONTAINED"));
+    assert!(stdout_rt.contains("ALL 5 ADVERSARIAL SCENARIOS CONTAINED"));
 
     // 2. `genos-sentinel inspect-tx` rejects a real RLP-encoded EIP-7702 (`0x04`) SetCode transaction with exit code 1
     let rlp_7702 = builders::build_real_rlp_eip7702_tx(1, [0xAA; 20], 0, 0, [0xDE; 20]);
