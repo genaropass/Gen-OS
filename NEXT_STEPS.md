@@ -3,12 +3,19 @@
 > Archivo vivo. El agente que trabaje en el proyecto lo actualiza **al terminar cada sesión**.
 > El plan completo está en [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
-**Fase actual:** Fase 6 completada (`genos-sentinel` + CI multiplataforma) / Fase 7 (Lanzamiento)  
-**Última actualización:** 2026-10-31
+**Fase actual:** `v0.4.0` completada (Endurecimiento Profundo, Keccak-256 + ABI real + `safeTxHash`, XMSS persistente, Eval estilo AgentDojo)  
+**Última actualización:** 2026-12-05
 
 ---
 
-## 1. Completado en esta sesión (Fases 0 a 6 + `genos-sentinel` — 100% Verificado, 94/94 Tests)
+## 1. Completado hasta hoy (108/108 Tests Pasando)
+
+1. [x] **Endurecimiento `v0.4.0` (`genos-guard` + `genos-sentinel` + `causal-core`):**
+   - **Cierre de bypasses MCP y RPC:** Seguimiento de taint en `resources/read`, `prompts/get` y bloqueo de `sampling/createMessage`; inspección fail-closed de batches JSON-RPC (`[...]`); normalización léxica de rutas (`scratch/../../.env`) y DLP preciso (`AKIA[0-9A-Z]{16}`, PEM Base64, claves hex de 256 bits).
+   - **Criptografía con estado segura:** `FileBackedXmssSigner` con `fsync` atómico previo a firmar y separación física de la clave pública raíz XMSS del archivo del ledger (`SignedAuditLedger::verify_integrity_with_pubkey`).
+   - **Ethereum real:** `Keccak-256` `#![no_std]` (`causal-core::keccak`), decodificador ABI dinámico de Solidity (`execTransaction`), allowlist EIP-7702 (`allowed_eip7702_delegates`) y comando CLI `genos-sentinel safe-hash`.
+   - **Evaluación cuantitativa estilo AgentDojo:** `genos-guard eval` con 25 escenarios (**0.0% ASR / 100.0% utilidad benigna**) y `--version` en ambos CLIs.
+   - **Transparencia técnica:** Sección `Known Limitations & Threat Boundaries` en [`README.md`](README.md).
 
 1. [x] **Fase 0 (Honestidad y limpieza):**
    - Ejecutados `cargo test --workspace` (**94/94 tests pasando**, 0 fallos, 0 warnings) y `cargo run --release -p xtask -- bench` en hardware real (**AMD Ryzen 9 3900X 12-Core / 24-Thread, 32 GiB RAM**).

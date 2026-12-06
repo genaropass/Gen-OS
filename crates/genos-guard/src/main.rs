@@ -28,6 +28,10 @@ fn main() {
         print_usage();
         return;
     }
+    if args[0] == "--version" || args[0] == "-V" {
+        println!("genos-guard {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
 
     match args[0].as_str() {
         "eval" => cmd_eval(),

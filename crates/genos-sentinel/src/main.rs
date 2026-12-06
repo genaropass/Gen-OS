@@ -18,6 +18,9 @@ fn main() {
     let cmd = args.first().map(|s| s.as_str()).unwrap_or("redteam");
 
     match cmd {
+        "--version" | "-V" => {
+            println!("genos-sentinel {}", env!("CARGO_PKG_VERSION"));
+        }
         "redteam" => {
             println!("================================================================================");
             println!("  GENOS SHIELD + SENTINEL — ADVERSARIAL RED-TEAM REPLAY SUITE");

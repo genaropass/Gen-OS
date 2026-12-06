@@ -77,4 +77,12 @@ fn test_cli_redteam_and_inspect_rlp_and_safe_json() {
     let stdout_hash = String::from_utf8_lossy(&out_hash.stdout);
     assert!(stdout_hash.contains("safeTxHash       : 0x"));
     assert!(stdout_hash.contains("0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"));
+
+    // 6. `genos-sentinel --version` prints version cleanly
+    let out_ver = Command::new(sentinel_bin())
+        .arg("--version")
+        .output()
+        .expect("run --version");
+    assert!(out_ver.status.success());
+    assert!(String::from_utf8_lossy(&out_ver.stdout).contains("genos-sentinel"));
 }
