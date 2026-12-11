@@ -17,7 +17,7 @@ Traditional operating system architectures, including Linux, Windows, and POSIX 
 
 In this paper, we introduce **GenOS**, a tri-engine Zero-Trust security architecture implemented in 100% stable Rust (`rustc 1.99.0`) with zero external crate dependencies. GenOS shares a portable `#![no_std]` verification core (`causal-core` and `capability-engine`) across three execution planes: (1) a bare-metal x86-64 microkernel (`kernel/`) that boots via a SHA-256 verified UEFI Limine 8.7.0 protocol and enforces hardware CPU security registers (`CR0.WP`, `EFER.NXE`, `CR4.SMEP`, `CR4.SMAP`, and `CR4.UMIP`); (2) **`genos-guard`**, a drop-in user-space MCP security proxy featuring Decentralized Information Flow Control (DIFC), cryptographic Data Loss Prevention (DLP), scoped path rules, and a localhost transactional Escrow queue; and (3) **`genos-sentinel`**, a dual-ring Zero-Trust Perimeter (**GenOS Shield**: IPv4/CIDR allowlisting, cryptographically signed binary manifests, and WOTS-signed peer envelopes with monotonic anti-replay nonces) paired with an independent Ethereum RLP and Safe{Wallet} EIP-712 Policy Co-Signer (**GenOS Sentinel**) that detects EIP-7702 `0x04` SetCode delegations, `DELEGATECALL` blind-signing spoofs, and velocity anomalies before tripping a global multi-chain Circuit Breaker.
 
-Protection domains are mediated by a constant-time $\mathcal{O}(1)$ Capability Engine employing generational epoch tokens ($\text{CapId} = \langle \text{slot}, \text{generation} \rangle$) and a Bell-LaPadula/Biba DIFC lattice. Auditability is anchored in a hash-chained causal ledger supporting post-quantum Winternitz One-Time Signatures (WOTS, $w=16$) immune to Shor's algorithm and cryptographic Merkle inclusion proofs (`CausalMembershipProof`). Resource arbitration is governed by **SchedCP**, achieving an empirical Jain's Fairness Index of $0.9996$. User-space statistical evaluation ($N=10$ runs on an AMD Ryzen 9 3900X 12-Core / 24-Thread processor) demonstrates capability validation latencies of $1.9\text{ ns/op}$ ($531.6\text{M ops/s}$), Escrow staging latencies of $83.6\text{ ns/action}$ ($12.0\text{M ops/s}$), IPC DIFC routing in $1.1\text{ }\mu\text{s/msg}$, and a 100% pass rate across 97 automated unit, end-to-end MCP proxy, Lazarus Red-Team replay, and adversarial security tests.
+Protection domains are mediated by a constant-time $\mathcal{O}(1)$ Capability Engine employing generational epoch tokens ($\text{CapId} = \langle \text{slot}, \text{generation} \rangle$) and a Bell-LaPadula/Biba DIFC lattice. Auditability is anchored in a hash-chained causal ledger supporting hash-based post-quantum signatures (WOTS, $w=16$, and stateful multi-use XMSS-SHA256-W16 with disk-synced leaf counters) designed to resist Shor's algorithm, alongside cryptographic Merkle inclusion proofs (`CausalMembershipProof`). Resource arbitration is governed by **SchedCP**, achieving an empirical Jain's Fairness Index of $0.9996$. User-space statistical evaluation ($N=10$ runs on an AMD Ryzen 9 3900X 12-Core / 24-Thread processor) demonstrates capability validation latencies of $1.9\text{ ns/op}$ ($531.6\text{M ops/s}$), Escrow staging latencies of $83.6\text{ ns/action}$ ($12.0\text{M ops/s}$), IPC DIFC routing in $1.1\text{ }\mu\text{s/msg}$, and a 100% pass rate across 109 automated unit, integration, MCP proxy, Ethereum Keccak-256 / GnosisSafe EIP-712, and adversarial regression tests.
 
 ### Resumen Oficial (Español)
 Los sistemas operativos convencionales (Linux, Windows, BSD) fueron diseñados bajo la premisa de procesos binarios estáticos y deterministas. Tanto en la era de los agentes autónomos de IA como en la infraestructura de custodia criptográfica institucional, la **ejecución a ciegas (*blind execution*)** expone brechas críticas ante la inyección indirecta de prompts (*Indirect Prompt Injection*), exfiltración de secretos, delegaciones maliciosas (`EIP-7702 SetCode`) y firmas a ciegas en interfaces web comprometidas (`DELEGATECALL`). En este trabajo presentamos **GenOS**, una arquitectura Zero-Trust de triple motor implementada íntegramente en Rust estable (`rustc 1.99.0`) con cero dependencias externas: (1) un microkernel bare-metal x86-64 (`#![no_std]`) con aislamiento en Ring 3 (`CR0.WP`, `EFER.NXE`, `CR4.SMEP/SMAP/UMIP`); (2) **`genos-guard`**, un proxy de seguridad para el protocolo Model Context Protocol (MCP) con seguimiento de contaminación DIFC, prevención de fuga de secretos (DLP), alcances de rutas y retención en Escrow; y (3) **`genos-sentinel`**, un perímetro Zero-Trust (**GenOS Shield**: listas blancas CIDR IPv4, manifiestos de binarios firmados y sobres con nonces anti-replay) junto a un co-firmante de políticas (**GenOS Sentinel**) con decodificador independiente RLP/EIP-712, disyuntor de velocidad por ventana deslizante y quórum criptográfico M-de-N. La evaluación empírica sobre un procesador AMD Ryzen 9 3900X (12 núcleos / 24 hilos) demuestra validación de capacidades en $1.9\text{ ns}$, staging en Escrow en $83.6\text{ ns}$, latencia de IPC en $1.1\text{ }\mu\text{s}$ y 100% de aprobación en las 97 pruebas automatizadas y escenarios Red-Team del workspace.
@@ -376,24 +376,25 @@ Untrusted computational kernels execute inside `agent-vm` (`src/lib.rs` and `src
 | **10** | **PQC WOTS Digital Signing ($w=16$)** | **158.9 $\mu$s** | 165.2 $\mu$s | — | **6,295 signs/s** | 128-bit Grover-bounded post-quantum sig |
 
 ### 8.3 Automated Verification Test Suite
-Across all 9 user-space crates, the GenOS test suite achieves a **100% pass rate (97/97 tests)**:
+Across all 9 user-space crates, the GenOS test suite achieves a **100% pass rate (109/109 tests)**:
 ```text
 ========================================================================
-   GENOS COMPREHENSIVE TEST SUITE: 97 PASSED, 0 FAILED (100% PASS RATE)
+   GENOS COMPREHENSIVE TEST SUITE: 109 PASSED, 0 FAILED (100% PASS RATE)
 ========================================================================
-[causal-core]       18 tests passed (SHA-256, WOTS, Merkle proofs, Escrow)
+[causal-core]       22 tests passed (SHA-256, Keccak-256, WOTS, XMSS, Merkle, Escrow)
 [capability-engine]  4 tests passed (Mint, Derive, Attenuation, CSpace DoS)
-[agent-ipc]         11 tests passed (4 unit + 7 formal adversarial attacks)
+[agent-ipc]         11 tests passed (4 unit + 7 adversarial attack tests)
 [agent-runtime]     17 tests passed (Unit, MCP, Gmail IPI, Multiverse tx)
 [agent-scheduler]    6 tests passed (EDF, CPI, Jain's Fairness Index = 0.9996)
 [agent-vm]          11 tests passed (Bytecode, AssertCap, Gas, WASM sandbox)
 [semantic-fs]        6 tests passed (Cosine Search, BranchFS, WAL recovery)
-[genos-guard]       15 tests passed (13 unit + DLP/Scopes + 2 E2E proxy)
-[genos-sentinel]     9 tests passed (8 unit/Red-Team + 1 E2E CLI RLP/Safe)
+[genos-guard]       19 tests passed (17 unit/regression/DLP/poisoning + 2 E2E proxy)
+[genos-sentinel]    13 tests passed (12 unit/ABI/XMSS/RPC/Red-Team + 1 E2E CLI)
 ------------------------------------------------------------------------
-TOTAL:              97 / 97 Verified Tests (0 Warnings, 0 Failures)
+TOTAL:              109 / 109 Verified Tests (0 Warnings, 0 Failures)
 ========================================================================
 ```
+*Note on scope:* The internal red-team scenarios, `genos-guard selftest`, and Bitcoin frame parser use deterministic internal test fixtures rather than live external LLM benchmarks (such as AgentDojo) or full BIP-174 PSBTs. Ethereum RLP (`0x02`/`0x04`), Keccak-256, dynamic Solidity ABI decoding, and GnosisSafe v1.3/v1.4 EIP-712 `safeTxHash` follow Mainnet specifications; `causal-core::pqc` has not undergone a third-party cryptographic audit.
 
 ---
 

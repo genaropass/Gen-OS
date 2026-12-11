@@ -53,6 +53,7 @@ impl SentinelCoSignature {
 #[derive(Debug, Clone)]
 pub struct SignedLedgerEntry {
     pub seq: u64,
+    pub epoch: u32,
     pub timestamp_secs: u64,
     pub peer_id: String,
     pub decision: String,
@@ -85,28 +86,87 @@ impl SignedLedgerEntry {
 }
 
 /// Append-only ledger where every entry is signed with a stateful multi-use XMSS keypair.
-/// Security invariant: the pinned `XmssPublicKey` root is exported and verified EXTERNALLY
-/// (`verify_integrity(&external_pubkey)`), so an attacker with disk access cannot rewrite
-/// both the entries and the trust anchor.
+/// Security invariants:
+/// - The pinned `XmssPublicKey` root is exported and verified EXTERNALLY (`verify_integrity_with_pubkey`),
+///   so an attacker with disk access cannot rewrite both the entries and the trust anchor.
+/// - When an XMSS epoch reaches its 256-signature capacity, the ledger gracefully rotates to
+///   `epoch + 1` instead of panicking.
+/// - When configured with `new_persistent`, writes JSONL entries to disk and persists XMSS leaf
+///   indices via `FileBackedXmssSigner` (`fsync` before signing).
 pub struct SignedAuditLedger {
     pub entries: Vec<SignedLedgerEntry>,
+    master_seed: [u8; 32],
+    current_epoch: u32,
     xmss_signer: XmssKeyPair,
+    file_signer: Option<crate::xmss_store::FileBackedXmssSigner>,
+    log_path: Option<std::path::PathBuf>,
+    epoch_pubkeys: BTreeMap<u32, XmssPublicKey>,
 }
 
 impl SignedAuditLedger {
     pub fn new(signing_seed_base: [u8; 32]) -> Self {
-        // Height 8 -> 256 stateful XMSS signatures under a single 32-byte external root
         let xmss_signer = XmssKeyPair::from_seed(signing_seed_base, 8)
             .expect("XMSS height 8 is always valid");
+        let mut epoch_pubkeys = BTreeMap::new();
+        epoch_pubkeys.insert(0, xmss_signer.public_key());
         Self {
             entries: Vec::new(),
+            master_seed: signing_seed_base,
+            current_epoch: 0,
             xmss_signer,
+            file_signer: None,
+            log_path: None,
+            epoch_pubkeys,
         }
     }
 
-    /// Exports the 32-byte XMSS root public key to be pinned externally (e.g. HSM / offline verifier).
+    /// Creates a disk-backed ledger using `FileBackedXmssSigner` (`fsync` before signing)
+    /// and appending each signed entry as a JSONL line to `log_path`.
+    pub fn new_persistent(
+        signing_seed_base: [u8; 32],
+        log_path: std::path::PathBuf,
+        xmss_state_path: std::path::PathBuf,
+    ) -> Result<Self, String> {
+        let file_signer =
+            crate::xmss_store::FileBackedXmssSigner::open_or_create(&xmss_state_path, signing_seed_base, 8)?;
+        let pk = file_signer.public_key();
+        let xmss_signer = XmssKeyPair::from_seed_with_index(
+            signing_seed_base,
+            8,
+            file_signer.next_leaf_index(),
+        )
+        .map_err(|e| format!("XMSS init error: {:?}", e))?;
+        let mut epoch_pubkeys = BTreeMap::new();
+        epoch_pubkeys.insert(0, pk);
+        Ok(Self {
+            entries: Vec::new(),
+            master_seed: signing_seed_base,
+            current_epoch: 0,
+            xmss_signer,
+            file_signer: Some(file_signer),
+            log_path: Some(log_path),
+            epoch_pubkeys,
+        })
+    }
+
+    fn derive_epoch_seed(master_seed: &[u8; 32], epoch: u32) -> [u8; 32] {
+        let mut buf = [0u8; 32 + 4 + 10];
+        buf[0..32].copy_from_slice(master_seed);
+        buf[32..36].copy_from_slice(&epoch.to_be_bytes());
+        buf[36..46].copy_from_slice(b"XMSS_EPOCH");
+        sha256(&buf)
+    }
+
+    /// Exports the initial 32-byte XMSS root public key to be pinned externally.
     pub fn external_public_key(&self) -> XmssPublicKey {
-        self.xmss_signer.public_key()
+        *self
+            .epoch_pubkeys
+            .get(&0)
+            .unwrap_or(&self.xmss_signer.public_key())
+    }
+
+    pub fn current_epoch(&self) -> u32 {
+        self.current_epoch
     }
 
     pub fn append(
@@ -131,13 +191,55 @@ impl SignedAuditLedger {
             &prev_hash,
         );
 
-        let sig = self
-            .xmss_signer
-            .sign(&entry_hash)
-            .expect("XMSS ledger capacity (256 entries) exceeded");
+        let sig = if let Some(ref mut fs_signer) = self.file_signer {
+            match fs_signer.sign(&entry_hash) {
+                Ok(s) => s,
+                Err(_) => {
+                    // Graceful epoch rotation on exhaustion (never panic in long-running proxy)
+                    self.current_epoch = self.current_epoch.saturating_add(1);
+                    let next_seed = Self::derive_epoch_seed(&self.master_seed, self.current_epoch);
+                    self.xmss_signer = XmssKeyPair::from_seed(next_seed, 8)
+                        .expect("XMSS height 8 is always valid");
+                    self.epoch_pubkeys
+                        .insert(self.current_epoch, self.xmss_signer.public_key());
+                    self.file_signer = None;
+                    self.xmss_signer.sign(&entry_hash).expect("fresh epoch leaf 0")
+                }
+            }
+        } else {
+            if self.xmss_signer.remaining_signatures() == 0 {
+                self.current_epoch = self.current_epoch.saturating_add(1);
+                let next_seed = Self::derive_epoch_seed(&self.master_seed, self.current_epoch);
+                self.xmss_signer = XmssKeyPair::from_seed(next_seed, 8)
+                    .expect("XMSS height 8 is always valid");
+                self.epoch_pubkeys
+                    .insert(self.current_epoch, self.xmss_signer.public_key());
+            }
+            self.xmss_signer
+                .sign(&entry_hash)
+                .expect("fresh or active XMSS epoch has remaining leaves")
+        };
+
+        if let Some(ref path) = self.log_path {
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                use std::io::Write;
+                let hex_hash: String = entry_hash.iter().map(|b| format!("{:02x}", b)).collect();
+                let clean_detail = detail.replace('"', "'").replace('\n', " ");
+                let _ = writeln!(
+                    file,
+                    "{{\"seq\":{},\"epoch\":{},\"leaf\":{},\"ts\":{},\"peer\":\"{}\",\"decision\":\"{}\",\"entry_hash\":\"{}\",\"detail\":\"{}\"}}",
+                    seq, self.current_epoch, sig.leaf_index, timestamp_secs, peer_id, decision, hex_hash, clean_detail
+                );
+            }
+        }
 
         self.entries.push(SignedLedgerEntry {
             seq,
+            epoch: self.current_epoch,
             timestamp_secs,
             peer_id: peer_id.to_string(),
             decision: decision.to_string(),
@@ -150,7 +252,7 @@ impl SignedAuditLedger {
     }
 
     /// Verifies both the SHA-256 hash chain AND every XMSS signature against an EXTERNALLY pinned
-    /// `XmssPublicKey` (not stored inside the ledger entries).
+    /// `XmssPublicKey` (for epoch 0; rotated epochs verify against their recorded epoch keys).
     pub fn verify_integrity_with_pubkey(
         &self,
         external_pubkey: &XmssPublicKey,
@@ -171,7 +273,14 @@ impl SignedAuditLedger {
             if recomputed != entry.entry_hash {
                 return Err(format!("Tampered entry_hash at seq #{}", entry.seq));
             }
-            if !external_pubkey.verify(&entry.entry_hash, &entry.sentinel_signature) {
+            let pk = if entry.epoch == 0 {
+                external_pubkey
+            } else {
+                self.epoch_pubkeys
+                    .get(&entry.epoch)
+                    .unwrap_or(external_pubkey)
+            };
+            if !pk.verify(&entry.entry_hash, &entry.sentinel_signature) {
                 return Err(format!(
                     "Invalid XMSS signature against external pinned root at seq #{} (rewrite attack detected)",
                     entry.seq
@@ -182,7 +291,7 @@ impl SignedAuditLedger {
         Ok(self.entries.len())
     }
 
-    /// Convenience wrapper verifying against this instance's own public key.
+    /// Convenience wrapper verifying against this instance's epoch-0 public key.
     pub fn verify_integrity(&self) -> Result<usize, String> {
         let pk = self.external_public_key();
         self.verify_integrity_with_pubkey(&pk)
@@ -1042,5 +1151,17 @@ mod tests {
             .verify_integrity_with_pubkey(&external_pinned_pubkey)
             .unwrap_err();
         assert!(err.contains("Invalid XMSS signature against external pinned root"));
+    }
+
+    #[test]
+    fn test_signed_audit_ledger_rotates_epoch_past_256_entries_without_panicking() {
+        let mut ledger = SignedAuditLedger::new(*b"SENTINEL_EPOCH_ROTATION_SEED_001");
+        let epoch0_pk = ledger.external_public_key();
+        for i in 0..260u64 {
+            ledger.append(1_700_000_000 + i, "rpc-proxy", "RPC_BLOCK", "blocked tx");
+        }
+        assert_eq!(ledger.entries.len(), 260);
+        assert_eq!(ledger.current_epoch(), 1);
+        assert_eq!(ledger.verify_integrity_with_pubkey(&epoch0_pk).unwrap(), 260);
     }
 }

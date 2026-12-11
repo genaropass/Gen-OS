@@ -5,7 +5,7 @@
 [![CI](https://github.com/genaropass/Gen-OS/actions/workflows/ci.yml/badge.svg)](https://github.com/genaropass/Gen-OS/actions/workflows/ci.yml)
 [![Rust 1.99.0 Stable](https://img.shields.io/badge/Rust-1.99.0_Stable-orange?logo=rust)](https://www.rust-lang.org/)
 [![Zero External Dependencies](https://img.shields.io/badge/Dependencies-0_crates.io-brightgreen)](#architecture-one-no_std-core-three-execution-engines)
-[![Tests](https://img.shields.io/badge/Tests-108%2F108_Passing-success)](docs/EVIDENCIA.md)
+[![Tests](https://img.shields.io/badge/Tests-109%2F109_Passing-success)](docs/EVIDENCIA.md)
 [![PQC](https://img.shields.io/badge/PQC-XMSS_%2B_WOTS-blueviolet)](#architecture-one-no_std-core-three-execution-engines)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -160,8 +160,8 @@ Output of `genos-guard why 5`:
 
 | Component | Description | Status |
 |---|---|---|
-| `genos-guard` | MCP JSON-RPC 2.0 stdio proxy (`tools/call`, `resources/read`, `prompts/get`, `sampling`, batches), anti-Tool-Poisoning & Rug-Pull SHA-256 pinning, canonical path normalization, DLP secret scanner, DIFC session taint, Escrow UI + CLI, AgentDojo-style `eval` | ✅ **19 unit & E2E tests** |
-| `genos-sentinel` | **Ring 1 Shield** (CIDR IP allowlist, signed binary manifests, signed peer envelopes + anti-replay nonces) + **Ring 2 Sentinel** (Keccak-256, Ethereum RLP, dynamic Solidity ABI, official GnosisSafe EIP-712 `safeTxHash`, EIP-7702 allowlists, file-backed `fsync` XMSS signer, live ETH RPC proxy) + **East-West A2A XMSS Firewall** | ✅ **12 unit, CLI & Red-Team tests** |
+| `genos-guard` | MCP JSON-RPC 2.0 stdio proxy (`tools/call`, `resources/read`, `prompts/get`, `sampling`, batches), anti-Tool-Poisoning & Rug-Pull SHA-256 pinning, canonical path normalization, DLP secret scanner, DIFC session taint, Escrow UI + CLI, internal policy `selftest` | ✅ **19 unit & E2E tests** |
+| `genos-sentinel` | **Ring 1 Shield** (CIDR IP allowlist, signed binary manifests, signed peer envelopes + anti-replay nonces) + **Ring 2 Sentinel** (Keccak-256, Ethereum RLP, dynamic Solidity ABI, official GnosisSafe EIP-712 `safeTxHash`, EIP-7702 allowlists, persistent `fsync` XMSS signer with epoch rotation, live ETH RPC proxy) + **East-West A2A XMSS Firewall** | ✅ **13 unit, CLI & Red-Team tests** |
 | `capability-engine` | Generational capabilities (`CapId(slot, generation)`), attenuation, cascading revocation, bounded `CSpace` | ✅ **4 tests** |
 | `causal-core` | Security labels, taint masks, Merkle-DAG causal ledger, `why()`, Merkle inclusion proofs, `EscrowManager`, FIPS 180-4 SHA-256 (NIST CAVP), Ethereum **Keccak-256**, **WOTS (`w=16`) & Multi-Use XMSS-SHA256-W16** | ✅ **22 tests** |
 | `agent-ipc` | DIFC labelled channels + 7 adversarial security tests | ✅ **11 tests** |
@@ -171,7 +171,7 @@ Output of `genos-guard why 5`:
 | `semantic-fs` | Copy-on-Write branches, 32-D cosine search, crash-consistent WAL | ✅ **6 tests** |
 | `kernel/` | Bare-metal x86-64 UEFI microkernel (Limine 8.7.0, PML4, Ring 3 `SYSCALL`/`SYSRET`, `SMEP`/`SMAP`/`UMIP`, VirtIO-Blk) | 🔬 **Research prototype** |
 
-All **108 automated tests** and the $N=10$ release benchmark numbers (measured on an AMD Ryzen 9 3900X 12-Core / 24-Thread processor) are recorded with raw output in [`docs/EVIDENCIA.md`](docs/EVIDENCIA.md).
+All **109 automated tests** and the $N=10$ release benchmark numbers (measured on an AMD Ryzen 9 3900X 12-Core / 24-Thread processor) are recorded with raw output in [`docs/EVIDENCIA.md`](docs/EVIDENCIA.md).
 
 ---
 
@@ -187,8 +187,8 @@ All **108 automated tests** and the $N=10$ release benchmark numbers (measured o
 ## Workspace Commands
 
 ```powershell
-cargo test --workspace                 # Run all 108 unit, integration & red-team tests
-cargo run -p genos-guard --bin genos-guard -- eval  # Run 25-scenario AgentDojo-style ASR vs. Utility eval
+cargo test --workspace                                # Run all 109 unit, integration & red-team tests
+cargo run -p genos-guard --bin genos-guard -- selftest # Run 25-case internal policy regression suite
 cargo run -p genos-sentinel -- redteam # Run 5-scenario Lazarus/Binance/Bybit/A2A red-team suite
 cargo run -p genos-sentinel -- safe-hash --chain-id 1 --safe 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed --json '{"to":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","value":5000,"operation":0}'
 cargo run --release -p xtask -- bench  # Run statistical N=10 release microbenchmarks

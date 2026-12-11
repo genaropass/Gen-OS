@@ -1,6 +1,6 @@
 [package]
 name = "genos-guard"
-version = "0.1.0"
+version = "0.4.1"
 edition = "2021"
 description = "GenOS user-space MCP kernel proxy with DIFC taint tracking, Escrow human approval, and SHA-256 causal ledger"
 license = "MIT"

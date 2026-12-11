@@ -128,6 +128,89 @@ pub struct SafeTxParams {
     pub nonce: u128,
 }
 
+impl SafeTxParams {
+    /// Parses all GnosisSafe v1.3/v1.4 EIP-712 fields from a Safe Transaction JSON object.
+    /// Supports both integer and quoted decimal-string representations for uint256 fields.
+    pub fn from_json(
+        chain_id: u64,
+        safe_address: [u8; 20],
+        json_str: &str,
+    ) -> Result<Self, String> {
+        use crate::txdecode::parse_hex;
+
+        let parse_addr_opt = |key: &str, required: bool| -> Result<[u8; 20], String> {
+            match extract_json_str(json_str, key) {
+                Some(hex_s) if !hex_s.trim().is_empty() => {
+                    let bytes = parse_hex(&hex_s)?;
+                    if bytes.len() != 20 {
+                        return Err(format!("SafeTx '{}' must be 20 bytes", key));
+                    }
+                    let mut arr = [0u8; 20];
+                    arr.copy_from_slice(&bytes);
+                    Ok(arr)
+                }
+                _ if required => Err(format!("SafeTx JSON missing required '\"{}\"' field", key)),
+                _ => Ok([0u8; 20]),
+            }
+        };
+
+        let to = parse_addr_opt("to", true)?;
+        let gas_token = parse_addr_opt("gasToken", false)?;
+        let refund_receiver = parse_addr_opt("refundReceiver", false)?;
+
+        let data = match extract_json_str(json_str, "data") {
+            Some(hex_s) if !hex_s.trim().is_empty() && hex_s.trim() != "0x" => parse_hex(&hex_s)?,
+            _ => Vec::new(),
+        };
+
+        let value = extract_json_u128(json_str, "value").unwrap_or(0);
+        let operation = extract_json_u128(json_str, "operation").unwrap_or(0) as u8;
+        let safe_tx_gas = extract_json_u128(json_str, "safeTxGas").unwrap_or(0);
+        let base_gas = extract_json_u128(json_str, "baseGas").unwrap_or(0);
+        let gas_price = extract_json_u128(json_str, "gasPrice").unwrap_or(0);
+        let nonce = extract_json_u128(json_str, "nonce").unwrap_or(0);
+
+        Ok(Self {
+            chain_id,
+            safe_address,
+            to,
+            value,
+            data,
+            operation,
+            safe_tx_gas,
+            base_gas,
+            gas_price,
+            gas_token,
+            refund_receiver,
+            nonce,
+        })
+    }
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let pattern = format!("\"{}\"", key);
+    let idx = json.find(&pattern)?;
+    let rest = &json[idx + pattern.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let inner = &after[1..];
+    let end = inner.find('"')?;
+    Some(inner[..end].to_string())
+}
+
+fn extract_json_u128(json: &str, key: &str) -> Option<u128> {
+    let pattern = format!("\"{}\"", key);
+    let idx = json.find(&pattern)?;
+    let rest = &json[idx + pattern.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start().trim_start_matches('"');
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u128>().ok()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafeEip712Hashes {
     pub domain_separator: [u8; 32],
@@ -213,21 +296,44 @@ mod tests {
 
         let safe_addr = [0x11u8; 20];
         let to_addr = [0x22u8; 20];
-        let hashes = compute_safe_tx_hashes(&SafeTxParams {
-            chain_id: 1,
-            safe_address: safe_addr,
-            to: to_addr,
-            value: 1_000_000_000_000_000_000, // 1 ETH
-            data: vec![],
-            operation: 0,
-            safe_tx_gas: 0,
-            base_gas: 0,
-            gas_price: 0,
-            gas_token: [0u8; 20],
-            refund_receiver: [0u8; 20],
-            nonce: 7,
-        });
-        assert_eq!(to_hex(&hashes.safe_tx_hash).len(), 64);
+        let tx_json = r#"{
+            "to": "0x2222222222222222222222222222222222222222",
+            "value": "1000000000000000000",
+            "data": "0xdeadbeef",
+            "operation": 0,
+            "safeTxGas": "21000",
+            "baseGas": "5000",
+            "gasPrice": "1000000000",
+            "gasToken": "0x3333333333333333333333333333333333333333",
+            "refundReceiver": "0x4444444444444444444444444444444444444444",
+            "nonce": 42
+        }"#;
+        let parsed = SafeTxParams::from_json(1, safe_addr, tx_json).unwrap();
+        assert_eq!(parsed.to, to_addr);
+        assert_eq!(parsed.value, 1_000_000_000_000_000_000);
+        assert_eq!(parsed.data, vec![0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(parsed.safe_tx_gas, 21_000);
+        assert_eq!(parsed.base_gas, 5_000);
+        assert_eq!(parsed.gas_price, 1_000_000_000);
+        assert_eq!(parsed.gas_token, [0x33u8; 20]);
+        assert_eq!(parsed.refund_receiver, [0x44u8; 20]);
+        assert_eq!(parsed.nonce, 42);
+
+        let hashes_nonce_42 = compute_safe_tx_hashes(&parsed);
+        let mut parsed_nonce_43 = parsed.clone();
+        parsed_nonce_43.nonce = 43;
+        let hashes_nonce_43 = compute_safe_tx_hashes(&parsed_nonce_43);
+        assert_ne!(
+            hashes_nonce_42.safe_tx_hash, hashes_nonce_43.safe_tx_hash,
+            "Different nonce MUST produce different safeTxHash"
+        );
+        // Verify exact domainSeparator for (chainId=1, safe=0x11..11)
+        let mut expected_dom_in = Vec::new();
+        expected_dom_in.extend_from_slice(&SAFE_DOMAIN_SEPARATOR_TYPEHASH);
+        expected_dom_in.extend_from_slice(&encode_u128_word(1));
+        expected_dom_in.extend_from_slice(&encode_addr_word(&safe_addr));
+        assert_eq!(hashes_nonce_42.domain_separator, keccak256(&expected_dom_in));
+        assert_eq!(to_hex(&hashes_nonce_42.safe_tx_hash).len(), 64);
 
         // Build real Solidity ABI params for execTransaction(to, value, offset(data)=128, operation=1, data_len=4, data=0xaabbccdd)
         let mut abi_params = Vec::new();

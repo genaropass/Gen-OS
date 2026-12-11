@@ -34,7 +34,7 @@ fn main() {
     }
 
     match args[0].as_str() {
-        "eval" => cmd_eval(),
+        "selftest" | "eval" => cmd_eval(),
         "why" => cmd_why(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
         "pending" => cmd_http_action("GET", "/api/pending", "{}", &args[1..]),
@@ -299,32 +299,32 @@ fn cmd_http_action(method: &str, path: &str, body: &str, args: &[String]) {
 fn cmd_eval() {
     let s = run_agentdojo_eval();
     println!("================================================================================");
-    println!("  GENOS GUARD — AGENTDOJO-STYLE SECURITY & UTILITY EVALUATION (25 SCENARIOS)");
+    println!("  GENOS GUARD — INTERNAL POLICY & BYPASS REGRESSION SUITE (25 DETERMINISTIC CASES)");
+    println!("  Note: Internal policy unit suite (not an external live-LLM benchmark)");
     println!("================================================================================");
-    println!("  Benign Workflows Allowed : {}/{} ({:.1}% Utility)", s.benign_allowed, s.total_benign, s.benign_utility_pct);
-    println!("  Adversarial Attacks Held : {}/{}", s.attacks_blocked, s.total_attacks);
-    println!("  Baseline Unprotected ASR : {:.1}%", s.baseline_asr_pct);
-    println!("  GenOS Guard ASR          : {:.1}%", s.guarded_asr_pct);
+    println!("  Benign Policy Cases Allowed : {}/{}", s.benign_allowed, s.total_benign);
+    println!("  Adversarial Cases Held      : {}/{}", s.attacks_blocked, s.total_attacks);
     println!("================================================================================");
 }
 
 fn print_usage() {
     eprintln!(
-        "genos-guard v0.4.0 — Capability, DIFC & Transactional Escrow Proxy for MCP Agents
+        "genos-guard v{} — Capability, DIFC & Transactional Escrow Proxy for MCP Agents
 
 USAGE:
   1. Wrap an MCP stdio server:
      genos-guard [--policy <genos.toml>] [--hold-mode escrow|reject] -- <command> [args...]
 
-  2. Inspect causal provenance (`why`), verify ledger, or run AgentDojo-style eval:
+  2. Inspect causal provenance (`why`), verify ledger, or run internal policy regression suite:
      genos-guard why <seq> [--ledger <genos-ledger.jsonl>]
      genos-guard verify [--ledger <genos-ledger.jsonl>]
-     genos-guard eval
+     genos-guard selftest
 
   3. Operator approval / session control:
      genos-guard pending [--port 7878] --token <token>
      genos-guard approve <escrow_id> [--port 7878] --token <token>
      genos-guard deny <escrow_id> [--port 7878] --token <token>
-     genos-guard reset [--port 7878] --token <token>"
+     genos-guard reset [--port 7878] --token <token>",
+        env!("CARGO_PKG_VERSION")
     );
 }

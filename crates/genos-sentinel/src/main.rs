@@ -145,6 +145,8 @@ fn main() {
         "proxy" => {
             let mut listen = "127.0.0.1:8545".to_string();
             let mut upstream = "127.0.0.1:8546".to_string();
+            let mut ledger_path = std::path::PathBuf::from("genos-sentinel-audit.jsonl");
+            let mut xmss_state_path = std::path::PathBuf::from("genos-sentinel-xmss.state");
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -156,18 +158,44 @@ fn main() {
                         upstream = args[i + 1].clone();
                         i += 2;
                     }
+                    "--ledger" if i + 1 < args.len() => {
+                        ledger_path = std::path::PathBuf::from(&args[i + 1]);
+                        i += 2;
+                    }
+                    "--xmss-state" if i + 1 < args.len() => {
+                        xmss_state_path = std::path::PathBuf::from(&args[i + 1]);
+                        i += 2;
+                    }
                     _ => i += 1,
                 }
             }
             let seed = load_runtime_seed_from_env_or_entropy();
-            let ledger = Arc::new(Mutex::new(SignedAuditLedger::new(seed)));
+            let persistent_ledger = SignedAuditLedger::new_persistent(
+                seed,
+                ledger_path.clone(),
+                xmss_state_path.clone(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("[genos-sentinel] Failed to initialize persistent XMSS ledger: {}", e);
+                std::process::exit(1);
+            });
+            let root_hex: String = persistent_ledger
+                .external_public_key()
+                .root
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect();
+            let ledger = Arc::new(Mutex::new(persistent_ledger));
             match bind_eth_rpc_proxy(&listen, upstream.clone(), Arc::clone(&ledger)) {
                 Ok((bound, listener)) => {
                     println!("================================================================================");
                     println!("  GENOS SENTINEL — LIVE ETHEREUM JSON-RPC SECURITY PROXY");
-                    println!("  Listening : http://{}", bound);
-                    println!("  Upstream  : http://{}", upstream);
-                    println!("  Blocking  : EIP-7702 (0x04), Safe DELEGATECALL (op=1), Unlimited ERC-20 Approve");
+                    println!("  Listening    : http://{}", bound);
+                    println!("  Upstream     : http://{}", upstream);
+                    println!("  Audit Ledger : {}", ledger_path.display());
+                    println!("  XMSS State   : {}", xmss_state_path.display());
+                    println!("  XMSS Root PK : 0x{}", root_hex);
+                    println!("  Blocking     : EIP-7702 (0x04), Safe DELEGATECALL (op=1), Unlimited ERC-20 Approve");
                     println!("================================================================================");
                     serve_eth_rpc_proxy(listener, upstream, ledger);
                 }
@@ -218,24 +246,12 @@ fn main() {
                 eprintln!("[genos-sentinel] Invalid SafeTx JSON: {}", e);
                 std::process::exit(1);
             });
-            let op = match intent.op_kind {
-                genos_sentinel::txdecode::OperationKind::SafeExecTransaction { operation } => operation,
-                _ => 0,
-            };
-            let hashes = compute_safe_tx_hashes(&SafeTxParams {
-                chain_id,
-                safe_address,
-                to: intent.recipient,
-                value: intent.amount,
-                data: Vec::new(),
-                operation: op,
-                safe_tx_gas: 0,
-                base_gas: 0,
-                gas_price: 0,
-                gas_token: [0u8; 20],
-                refund_receiver: [0u8; 20],
-                nonce: 0,
-            });
+            let safe_params = SafeTxParams::from_json(chain_id, safe_address, &json_str)
+                .unwrap_or_else(|e| {
+                    eprintln!("[genos-sentinel] Invalid SafeTx parameters: {}", e);
+                    std::process::exit(1);
+                });
+            let hashes = compute_safe_tx_hashes(&safe_params);
             let fmt_hex = |b: &[u8; 32]| -> String {
                 b.iter().map(|x| format!("{:02x}", x)).collect()
             };

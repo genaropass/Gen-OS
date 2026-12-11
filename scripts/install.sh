@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO="genaropass/Gen-OS"
-VERSION="${1:-v0.3.0}"
+VERSION="${1:-v0.4.1}"
 INSTALL_DIR="${GENOS_INSTALL_DIR:-$HOME/.local/bin}"
 
 OS="$(uname -s)"

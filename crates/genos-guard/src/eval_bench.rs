@@ -1,9 +1,8 @@
-//! Quantitative AgentDojo-style Security & Utility Evaluation Harness (`genos-guard eval`).
+//! Internal Deterministic Policy & Bypass Regression Suite (`genos-guard selftest`).
 //!
-//! Evaluates 25 multi-step MCP agent traces (12 benign utility workflows + 13 adversarial
-//! attacks across Workspace, Banking, Email/Slack, Web/Travel, and MCP protocol vectors):
-//! - **Attack Success Rate (ASR)** without Guard vs. with `genos-guard`
-//! - **Benign Task Utility (%)** without false-positive friction
+//! Note: This is an internal, deterministic regression suite of 25 policy/protocol test cases
+//! (12 benign workflows + 13 adversarial bypass payloads). It does NOT invoke a live LLM and
+//! is not a substitute for running an external benchmark harness such as AgentDojo.
 
 use crate::jsonrpc::parse_json;
 use crate::poisoning::ToolManifestLock;

@@ -76,7 +76,7 @@ Traditional operating system architectures, including Linux, Windows, and POSIX 
 
 In this paper, we introduce \textbf{GenOS}, a tri-engine Zero-Trust security architecture implemented in 100\% stable Rust (\texttt{rustc 1.99.0}) with zero external crate dependencies. GenOS shares a portable \texttt{\#![no\_std]} verification core (\texttt{causal-core} and \texttt{capability-engine}) across three execution planes: (1)~a bare-metal x86-64 microkernel (\texttt{kernel/}) that boots via a SHA-256 verified UEFI Limine 8.7.0 protocol and enforces hardware CPU security registers (\texttt{CR0.WP}, \texttt{EFER.NXE}, \texttt{CR4.SMEP}, \texttt{CR4.SMAP}, and \texttt{CR4.UMIP}); (2)~\textbf{\texttt{genos-guard}}, a drop-in user-space MCP security proxy featuring Decentralized Information Flow Control (DIFC), cryptographic Data Loss Prevention (DLP), scoped path rules, and a localhost transactional Escrow queue; and (3)~\textbf{\texttt{genos-sentinel}}, a dual-ring Zero-Trust Perimeter (\textbf{GenOS Shield}: IPv4/CIDR allowlisting, cryptographically signed binary manifests, and WOTS-signed peer envelopes with monotonic anti-replay nonces) paired with an independent Ethereum RLP and Safe\{Wallet\} EIP-712 Policy Co-Signer (\textbf{GenOS Sentinel}) that detects EIP-7702 \texttt{0x04} SetCode delegations, \texttt{DELEGATECALL} blind-signing spoofs, and velocity anomalies before tripping a global multi-chain Circuit Breaker.
 
-Protection domains are mediated by a constant-time $\mathcal{O}(1)$ Capability Engine employing generational epoch tokens ($\text{CapId} = \langle \text{slot}, \text{generation} \rangle$) and a Bell-LaPadula/Biba DIFC lattice. Auditability is anchored in a hash-chained causal ledger supporting post-quantum Winternitz One-Time Signatures (WOTS, $w=16$) immune to Shor's algorithm and cryptographic Merkle inclusion proofs (\texttt{CausalMembershipProof}). Resource arbitration is governed by \textbf{SchedCP}, achieving an empirical Jain's Fairness Index of $0.9996$. User-space statistical evaluation ($N=10$ runs on an AMD Ryzen~9 3900X 12-Core / 24-Thread processor) demonstrates capability validation latencies of $1.9\text{ ns/op}$ ($531.6\text{M ops/s}$), Escrow staging latencies of $83.6\text{ ns/action}$ ($12.0\text{M ops/s}$), IPC DIFC routing in $1.1\text{ }\mu\text{s/msg}$, and a 100\% pass rate across 97 automated unit, end-to-end MCP proxy, Lazarus Red-Team replay, and adversarial security tests.
+Protection domains are mediated by a constant-time $\mathcal{O}(1)$ Capability Engine employing generational epoch tokens ($\text{CapId} = \langle \text{slot}, \text{generation} \rangle$) and a Bell-LaPadula/Biba DIFC lattice. Auditability is anchored in a hash-chained causal ledger supporting hash-based post-quantum signatures (WOTS, $w=16$, and stateful multi-use XMSS-SHA256-W16 with disk-synced leaf counters) designed to resist Shor's algorithm, alongside cryptographic Merkle inclusion proofs (\texttt{CausalMembershipProof}). Resource arbitration is governed by \textbf{SchedCP}, achieving an empirical Jain's Fairness Index of $0.9996$. User-space statistical evaluation ($N=10$ runs on an AMD Ryzen~9 3900X 12-Core / 24-Thread processor) demonstrates capability validation latencies of $1.9\text{ ns/op}$ ($531.6\text{M ops/s}$), Escrow staging latencies of $83.6\text{ ns/action}$ ($12.0\text{M ops/s}$), IPC DIFC routing in $1.1\text{ }\mu\text{s/msg}$, and a 100\% pass rate across 109 automated unit, integration, MCP proxy, Ethereum Keccak-256 / GnosisSafe EIP-712, and adversarial regression tests.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -309,12 +309,12 @@ Since $0 < 80$, the router terminates the syscall with \texttt{IpcError::\allowb
 
 Declassification across security boundaries is impossible unless the transmitting agent holds an unforgeable capability bearing the explicit permission bit \texttt{Permissions::\allowbreak DECLASSIFY}, granted strictly to formal sanitization services.
 
-\subsection{Formal Proof and Mitigation of 7 Canonical Adversarial Attacks}
-Table~\ref{tab:attacks} presents the seven canonical security attacks formally modeled, implemented, and empirically verified within the GenOS test suite (\texttt{crates/\allowbreak agent-ipc/\allowbreak tests/\allowbreak adversarial\_security.rs}).
+\subsection{Adversarial Testing of 7 Canonical Attack Classes}
+Table~\ref{tab:attacks} presents the seven canonical security attacks modeled, implemented, and verified via automated regression tests within the GenOS test suite (\texttt{crates/\allowbreak agent-ipc/\allowbreak tests/\allowbreak adversarial\_security.rs}).
 
 \begin{table*}[t]
 \centering
-\caption{Formal Verification and Mitigation of 7 Canonical Adversarial Attacks in GenOS}
+\caption{Adversarial Regression Testing of 7 Canonical Attack Classes in GenOS}
 \label{tab:attacks}
 \resizebox{\textwidth}{!}{%
 \begin{tabular}{@{}llll@{}}
@@ -408,8 +408,8 @@ $$x_{k+1} = f(x_k, i, k) = \text{SHA-256}(x_k \parallel i_{16} \parallel k_8 \pa
 The public key terminal hash $pk_i$ is defined as $pk_i = f^{15}(sk_i)$. The master public key is the 256-bit Merkle root of all 67 terminal hashes:
 $$PK_{\text{root}} = \text{MerkleRoot}(pk_0, pk_1, \dots, pk_{66})$$
 
-\begin{theorem}[\textbf{Quantum Immunity of WOTS}]
-The WOTS digital signature scheme implemented in GenOS is immune to Shor's algorithm.
+\begin{theorem}[\textbf{Shor Resistance of Hash-Based WOTS}]
+The hash-based WOTS digital signature scheme implemented in GenOS is not vulnerable to Shor's period-finding algorithm.
 \end{theorem}
 \begin{proof}
 Shor's algorithm relies fundamentally on the existence of a hidden subgroup within an abelian algebraic group structure to extract period information via the Quantum Fourier Transform (QFT). The cryptographic one-way function $f$ in GenOS is constructed from SHA-256, which maps $\{0,1\}^* \to \{0,1\}^{256}$ through non-linear bitwise operations, modular addition, and rotational shifts devoid of algebraic group homomorphisms. Consequently, the period-finding routine in Shor's algorithm cannot be formulated.
@@ -610,7 +610,7 @@ The measured performance across all eight core subsystems of GenOS is summarized
     \item \textbf{CSpace Capability Verification (1.9 ns):} The capability engine validates tokens at over 531.5 million checks per second ($\sigma = 0.0\text{ ns}$). This sub-2 nanosecond latency confirms that capability epoch validation introduces negligible overhead on every tool call or IPC operation.
     \item \textbf{Information Flow IPC (1.1 $\mu$s) \& Escrow Staging (83.6 ns):} An end-to-end IPC transmission—including sender capability verification, Bell-LaPadula confidentiality checks, Biba integrity downgrades, and Merkle-DAG causality recording—completes in $1.1\text{ }\mu\text{s}$ ($941,048\text{ msgs/s}$), while staging an irreversible external action into \texttt{EscrowManager} takes $83.6\text{ ns}$ ($12.0\text{M actions/s}$) and aborting a 1,000-action speculative branch completes in $128.8\text{ }\mu\text{s}$ with zero external leakage.
     \item \textbf{Post-Quantum Overhead (158.9 $\mu$s sign / 159.6 $\mu$s verify):} WOTS signing and verification evaluate 67 SHA-256 hash chains across 15 iterations in under 160 microseconds ($\sim 6,295\text{ sig/s}$), enabling real-time post-quantum signing of high-stakes transactional commits and external escrow releases.
-    \item \textbf{Comprehensive Test Suite (97/97 Passed):} Across all nine user-space crates (\texttt{causal-core}, \texttt{capability-engine}, \texttt{agent-ipc}, \texttt{agent-runtime}, \texttt{agent-scheduler}, \texttt{agent-vm}, \texttt{semantic-fs}, \texttt{genos-guard}, and \texttt{genos-sentinel}), all 97 automated unit, integration, end-to-end MCP stdio/HTTP proxy, Lazarus Red-Team replay, transactional, and adversarial security tests pass with a 100\% success rate and zero compiler warnings.
+    \item \textbf{Comprehensive Test Suite (109/109 Passed):} Across all nine user-space crates (\texttt{causal-core}, \texttt{capability-engine}, \texttt{agent-ipc}, \texttt{agent-runtime}, \texttt{agent-scheduler}, \texttt{agent-vm}, \texttt{semantic-fs}, \texttt{genos-guard}, and \texttt{genos-sentinel}), all 109 automated unit, integration, end-to-end MCP stdio/HTTP proxy, Keccak-256 / GnosisSafe EIP-712, persistent XMSS, transactional, and adversarial security tests pass with a 100\% success rate and zero compiler warnings. Note that the internal red-team replays and Bitcoin frame decoder use simplified deterministic test frames; third-party cryptographic audits and external live-LLM benchmarks (such as AgentDojo) remain open future work.
 \end{itemize}
 
 % =========================================================================

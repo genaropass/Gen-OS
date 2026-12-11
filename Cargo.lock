@@ -54,7 +54,7 @@ version = "0.1.0"
 
 [[package]]
 name = "genos-guard"
-version = "0.1.0"
+version = "0.4.1"
 dependencies = [
  "capability-engine",
  "causal-core",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "genos-sentinel"
-version = "0.1.0"
+version = "0.4.1"
 dependencies = [
  "capability-engine",
  "causal-core",
