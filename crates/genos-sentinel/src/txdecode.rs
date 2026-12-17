@@ -661,6 +661,72 @@ fn decode_evm_rlp_items(
     decode_evm_frame(&synthetic, raw_tx_sha256)
 }
 
+/// Recovers the Ethereum `from` signer address from a signed RLP-encoded EIP-1559 (`0x02`, 12 items)
+/// or EIP-7702 (`0x04`, 13 items) transaction using pure-Rust `causal_core::secp256k1::ecrecover_eth_address`.
+pub fn recover_eth_tx_signer(raw_tx: &[u8]) -> Result<[u8; 20], String> {
+    if raw_tx.len() < 3 {
+        return Err("Truncated Ethereum RLP transaction".to_string());
+    }
+    let tx_type = raw_tx[0];
+    let unsigned_field_count = match tx_type {
+        0x02 => 9usize,  // EIP-1559: 9 unsigned fields + (v, r, s) = 12
+        0x04 => 10usize, // EIP-7702: 10 unsigned fields + (v, r, s) = 13
+        other => return Err(format!("Unsupported typed tx 0x{:02x} for ecrecover", other)),
+    };
+    let (RlpItem::List(items), _) = decode_rlp_item(&raw_tx[1..])? else {
+        return Err("Expected top-level RLP list".to_string());
+    };
+    if items.len() < unsigned_field_count + 3 {
+        return Err(format!(
+            "Unsigned transaction: expected {} RLP items (with v, r, s), got {}",
+            unsigned_field_count + 3,
+            items.len()
+        ));
+    }
+
+    // Re-encode unsigned fields `[0..unsigned_field_count]` to compute `keccak256(tx_type || RLP(unsigned))`
+    let encoded_unsigned: Vec<Vec<u8>> = items[..unsigned_field_count]
+        .iter()
+        .map(rlp_reencode_item)
+        .collect();
+    let rlp_unsigned = rlp_encode_list(&encoded_unsigned);
+    let mut preimage = Vec::with_capacity(1 + rlp_unsigned.len());
+    preimage.push(tx_type);
+    preimage.extend_from_slice(&rlp_unsigned);
+    let sighash = causal_core::keccak::keccak256(&preimage);
+
+    let v = match &items[unsigned_field_count] {
+        RlpItem::Bytes(b) => rlp_bytes_to_u128(b)? as u64,
+        _ => return Err("Invalid RLP v/y_parity field".to_string()),
+    };
+    let r = rlp_bytes_to_be32(&items[unsigned_field_count + 1])?;
+    let s = rlp_bytes_to_be32(&items[unsigned_field_count + 2])?;
+
+    causal_core::secp256k1::ecrecover_eth_address(&sighash, v, &r, &s)
+        .map_err(|e| format!("secp256k1 ecrecover failed: {:?}", e))
+}
+
+fn rlp_reencode_item(item: &RlpItem) -> Vec<u8> {
+    match item {
+        RlpItem::Bytes(b) => rlp_encode_bytes(b),
+        RlpItem::List(list) => {
+            let encoded: Vec<Vec<u8>> = list.iter().map(rlp_reencode_item).collect();
+            rlp_encode_list(&encoded)
+        }
+    }
+}
+
+fn rlp_bytes_to_be32(item: &RlpItem) -> Result<[u8; 32], String> {
+    match item {
+        RlpItem::Bytes(b) if b.len() <= 32 => {
+            let mut out = [0u8; 32];
+            out[32 - b.len()..].copy_from_slice(b);
+            Ok(out)
+        }
+        _ => Err("Invalid 32-byte RLP scalar (r or s)".to_string()),
+    }
+}
+
 /// Parses a hex string (`"0x04..."` or `"04..."`) into raw bytes.
 pub fn parse_hex(hex_str: &str) -> Result<Vec<u8>, String> {
     let clean = hex_str.trim().strip_prefix("0x").unwrap_or(hex_str.trim());
@@ -847,5 +913,53 @@ mod tests {
         let inner_intent = audit_safe_tx_json(unlimited_approve_json).unwrap();
         assert_eq!(inner_intent.risk, RiskLevel::Forbidden);
         assert!(inner_intent.summary.contains("unlimited=true"));
+    }
+
+    #[test]
+    fn test_recover_eth_tx_signer_on_signed_eip1559_rlp() {
+        use causal_core::keccak::keccak256;
+        use causal_core::secp256k1::{eth_address_from_privkey, Point, U256};
+
+        let priv_bytes = keccak256(b"GENOS_EIP1559_HOT_WALLET_PRIVKEY");
+        let expected_signer = eth_address_from_privkey(&priv_bytes).unwrap();
+        let d = U256::from_be_bytes(&priv_bytes);
+        let n = U256::SECP_N;
+
+        let unsigned_fields = vec![
+            rlp_encode_u128(1),                  // chain_id
+            rlp_encode_u128(7),                  // nonce
+            rlp_encode_u128(1_000_000_000),      // max_priority_fee
+            rlp_encode_u128(20_000_000_000),     // max_fee
+            rlp_encode_u128(21_000),             // gas_limit
+            rlp_encode_bytes(&[0xAA; 20]),       // to
+            rlp_encode_u128(10_000),             // value
+            rlp_encode_bytes(&[]),               // data
+            rlp_encode_list(&[]),                // access_list
+        ];
+        let rlp_unsigned = rlp_encode_list(&unsigned_fields);
+        let mut preimage = vec![0x02];
+        preimage.extend_from_slice(&rlp_unsigned);
+        let sighash = keccak256(&preimage);
+
+        let k = U256::from_be_bytes(&keccak256(b"GENOS_EIP1559_K_NONCE")).reduce_mod(n);
+        let (rx, ry) = match Point::GENERATOR.scalar_mul(k) {
+            Point::Affine { x, y } => (x, y),
+            Point::Infinity => panic!("unexpected infinity"),
+        };
+        let r = rx.reduce_mod(n);
+        let z = U256::from_be_bytes(&sighash).reduce_mod(n);
+        let s = k.inv_mod(n).mul_mod(z.add_mod(r.mul_mod(d, n), n), n);
+        let y_parity = (ry.0[0] & 1) as u128;
+
+        let mut signed_fields = unsigned_fields;
+        signed_fields.push(rlp_encode_u128(y_parity));
+        signed_fields.push(rlp_encode_bytes(&r.to_be_bytes()));
+        signed_fields.push(rlp_encode_bytes(&s.to_be_bytes()));
+
+        let mut raw_signed = vec![0x02];
+        raw_signed.extend_from_slice(&rlp_encode_list(&signed_fields));
+
+        let recovered = recover_eth_tx_signer(&raw_signed).unwrap();
+        assert_eq!(recovered, expected_signer);
     }
 }

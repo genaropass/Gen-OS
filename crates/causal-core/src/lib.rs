@@ -109,6 +109,7 @@ impl SecurityLabel {
 pub mod hash;
 pub mod keccak;
 pub mod pqc;
+pub mod secp256k1;
 
 pub use pqc::{
     CausalMembershipProof, MerkleProofStep, PqcKeyPair, PqcPublicKey, PqcSignature,

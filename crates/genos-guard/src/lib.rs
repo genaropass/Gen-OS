@@ -3,6 +3,7 @@
 
 pub mod escrow_http;
 pub mod eval_bench;
+pub mod http_proxy;
 pub mod jsonrpc;
 pub mod ledger;
 pub mod poisoning;

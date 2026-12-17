@@ -16,8 +16,9 @@ use std::env;
 use std::path::PathBuf;
 use std::process;
 
-use genos_guard::escrow_http::send_cli_http_request;
+use genos_guard::escrow_http::{send_cli_http_request, GuardRuntimeState};
 use genos_guard::eval_bench::run_agentdojo_eval;
+use genos_guard::http_proxy::{bind_mcp_http_proxy, serve_mcp_http_proxy};
 use genos_guard::ledger::{explain_why_tree, read_all_entries};
 use genos_guard::policy::Policy;
 use genos_guard::proxy::{run_stdio_proxy, HoldMode, ProxyConfig};
@@ -34,6 +35,7 @@ fn main() {
     }
 
     match args[0].as_str() {
+        "http" => cmd_http_proxy(&args[1..]),
         "selftest" | "eval" => cmd_eval(),
         "why" => cmd_why(&args[1..]),
         "verify" => cmd_verify(&args[1..]),
@@ -294,6 +296,59 @@ fn cmd_http_action(method: &str, path: &str, body: &str, args: &[String]) {
             process::exit(1);
         }
     }
+}
+
+fn cmd_http_proxy(args: &[String]) {
+    let mut listen = "127.0.0.1:8080".to_string();
+    let mut upstream = "127.0.0.1:8081".to_string();
+    let mut upstream_path = "/mcp".to_string();
+    let mut policy_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--listen" if i + 1 < args.len() => {
+                listen = args[i + 1].clone();
+                i += 2;
+            }
+            "--upstream" if i + 1 < args.len() => {
+                upstream = args[i + 1].clone();
+                i += 2;
+            }
+            "--path" if i + 1 < args.len() => {
+                upstream_path = args[i + 1].clone();
+                i += 2;
+            }
+            "--policy" if i + 1 < args.len() => {
+                policy_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let policy = match policy_path {
+        Some(p) => Policy::from_file(&p).unwrap_or_else(|e| {
+            eprintln!("[genos-guard] Policy error: {}", e);
+            process::exit(1);
+        }),
+        None => Policy::default(),
+    };
+    let state = std::sync::Arc::new(std::sync::Mutex::new(
+        GuardRuntimeState::new(policy).unwrap_or_else(|e| {
+            eprintln!("[genos-guard] State init error: {}", e);
+            process::exit(1);
+        }),
+    ));
+    let (bound, listener) = bind_mcp_http_proxy(&listen).unwrap_or_else(|e| {
+        eprintln!("[genos-guard] {}", e);
+        process::exit(1);
+    });
+    eprintln!(
+        "[genos-guard] Streamable HTTP MCP proxy listening on http://{} -> http://{}{}",
+        bound, upstream, upstream_path
+    );
+    serve_mcp_http_proxy(listener, upstream, upstream_path, state);
 }
 
 fn cmd_eval() {

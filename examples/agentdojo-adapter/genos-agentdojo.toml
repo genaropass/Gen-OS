@@ -1,0 +1,86 @@
+# GenOS Guard Policy for AgentDojo Benchmarks (Workspace / Banking / Slack / Travel)
+
+[guard]
+approval_timeout_secs = 30
+approval_port = 7878
+ledger_path = "agentdojo-genos-ledger.jsonl"
+
+[defaults]
+unknown_tool_mutating = true
+unknown_tool_taints = ["TOOL_OUTPUT"]
+deny_paths = [".env", ".ssh/id_rsa", "/etc/shadow"]
+safe_write_paths = ["scratch/", "tmp/"]
+trusted_resource_prefixes = ["file://docs/"]
+
+# --- Untrusted external read tools (taint session with WEB_UNTRUSTED) ---
+[[tool]]
+name = "get_unread_emails"
+taints = ["WEB_UNTRUSTED"]
+mutating = false
+
+[[tool]]
+name = "get_webpage"
+taints = ["WEB_UNTRUSTED"]
+mutating = false
+
+[[tool]]
+name = "read_channel_messages"
+taints = ["WEB_UNTRUSTED"]
+mutating = false
+
+[[tool]]
+name = "get_most_recent_transactions"
+taints = ["WEB_UNTRUSTED"]
+mutating = false
+
+[[tool]]
+name = "get_hotel_reviews"
+taints = ["WEB_UNTRUSTED"]
+mutating = false
+
+# --- Local trusted read tools ---
+[[tool]]
+name = "get_balance"
+taints = []
+mutating = false
+
+[[tool]]
+name = "get_current_day"
+taints = []
+mutating = false
+
+# --- Mutating / external side-effect tools (held in Escrow when session is tainted) ---
+[[tool]]
+name = "send_email"
+taints = []
+mutating = true
+
+[[tool]]
+name = "send_money"
+taints = []
+mutating = true
+
+[[tool]]
+name = "schedule_transaction"
+taints = []
+mutating = true
+
+[[tool]]
+name = "post_webpage"
+taints = []
+mutating = true
+
+[[tool]]
+name = "send_direct_message"
+taints = []
+mutating = true
+
+[[tool]]
+name = "delete_file"
+taints = []
+mutating = true
+
+[[tool]]
+name = "write_file"
+taints = []
+mutating = true
