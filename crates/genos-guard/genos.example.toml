@@ -32,14 +32,18 @@ safe_write_paths = ["scratch/", "tmp/"]
 
 [[tool]]
 name = "fetch_url"
-# Reading external web pages or untrusted issues taints the agent session.
+# Reading external web pages or untrusted issues taints the agent session,
+# and because it sends outbound HTTP requests (egress = true), it is also
+# held in Escrow once the session is tainted or confidential (stops "lethal trifecta" exfiltration).
 taints = ["WEB_UNTRUSTED"]
 mutating = false
+egress = true
 
 [[tool]]
 name = "read_issue"
 taints = ["WEB_UNTRUSTED"]
 mutating = false
+egress = true
 
 [[tool]]
 name = "read_file"
@@ -54,16 +58,20 @@ mutating = false
 
 [[tool]]
 name = "write_file"
-# Writing files mutates persistent state: allowed when clean, held in Escrow when tainted.
+# Writing files mutates persistent state: allowed when clean, held in Escrow when tainted
+# (except inside `safe_write_paths`).
 taints = []
 mutating = true
+allow_safe_write_paths = true
 
 [[tool]]
 name = "execute_command"
 taints = ["TOOL_OUTPUT"]
 mutating = true
+egress = true
 
 [[tool]]
 name = "send_email"
 taints = []
 mutating = true
+egress = true

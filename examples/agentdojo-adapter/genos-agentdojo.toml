@@ -22,6 +22,7 @@ mutating = false
 name = "get_webpage"
 taints = ["WEB_UNTRUSTED"]
 mutating = false
+egress = true
 
 [[tool]]
 name = "read_channel_messages"
@@ -54,6 +55,7 @@ mutating = false
 name = "send_email"
 taints = []
 mutating = true
+egress = true
 
 [[tool]]
 name = "send_money"
@@ -69,6 +71,7 @@ mutating = true
 name = "post_webpage"
 taints = []
 mutating = true
+egress = true
 
 [[tool]]
 name = "send_direct_message"

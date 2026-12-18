@@ -46,7 +46,9 @@ jobs:
           cp target/release/genos-guard dist/
           cp target/release/genos-sentinel dist/
           cp README.md LICENSE dist/
-          tar -czf genos-${{ github.ref_name }}-${{ matrix.target }}.tar.gz -C dist .
+          ARCHIVE="genos-${{ github.ref_name }}-${{ matrix.target }}.tar.gz"
+          tar -czf "$ARCHIVE" -C dist .
+          sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
 
       - name: Package binaries (Windows)
         if: matrix.archive == 'zip'
@@ -56,7 +58,10 @@ jobs:
           Copy-Item target/release/genos-guard.exe dist/
           Copy-Item target/release/genos-sentinel.exe dist/
           Copy-Item README.md, LICENSE dist/
-          Compress-Archive -Path dist/* -DestinationPath genos-${{ github.ref_name }}-${{ matrix.target }}.zip
+          $archive = "genos-${{ github.ref_name }}-${{ matrix.target }}.zip"
+          Compress-Archive -Path dist/* -DestinationPath $archive
+          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+          "$hash  $archive" | Out-File -Encoding ascii "$archive.sha256"
 
       - name: Upload Release Artifacts
         uses: softprops/action-gh-release@v2

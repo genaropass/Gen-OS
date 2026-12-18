@@ -637,9 +637,13 @@ fn setup_test_sentinel() -> (GenosSentinel, PqcKeyPair, [u8; 32], CapId, [u8; 20
         .register_manifest(manifest)
         .unwrap();
 
+    let peer_kp = PqcKeyPair::from_seed(*b"PROD_WITHDRAW_SVC_SESSION_KEY_01");
+
     // 2. Register production peer (`prod-withdraw-svc`) restricted to subnet `10.10.1.0/24`
+    // and cryptographically pinned to `peer_kp.public_key().root`
     sentinel.shield.register_peer(RegisteredPeer {
         peer_id: "prod-withdraw-svc".to_string(),
+        trusted_pubkey_roots: vec![peer_kp.public_key().root],
         allowed_subnets: vec![Ipv4Cidr::new([10, 10, 1, 0], 24)],
         allowed_binary_hashes: vec![binary_hash],
         origin_kind: PeerOriginKind::AutomatedProductionService,
@@ -670,7 +674,6 @@ fn setup_test_sentinel() -> (GenosSentinel, PqcKeyPair, [u8; 32], CapId, [u8; 20
     );
 
     let cap = sentinel.mint_withdrawal_capability(100);
-    let peer_kp = PqcKeyPair::from_seed(*b"PROD_WITHDRAW_SVC_SESSION_KEY_01");
 
     (sentinel, peer_kp, binary_hash, cap, whitelisted_warm_wallet)
 }
@@ -988,6 +991,13 @@ pub fn simulate_scenario_4_velocity_drain_and_quorum_protection() -> RedTeamRepo
     // -> Velocity limiter trips Circuit Breaker to FROZEN!
     let drain_tx = builders::build_evm_native_transfer(warm_wallet, 8_000);
     let peer_kp2 = PqcKeyPair::from_seed(*b"PROD_WITHDRAW_SVC_SESSION_KEY_09");
+    sentinel
+        .shield
+        .peers
+        .get_mut("prod-withdraw-svc")
+        .unwrap()
+        .trusted_pubkey_roots
+        .push(peer_kp2.public_key().root);
     let env2 = SignedPeerEnvelope::sign_new(
         "prod-withdraw-svc",
         [10, 10, 1, 20],

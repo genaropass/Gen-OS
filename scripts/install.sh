@@ -10,20 +10,29 @@ ARCH="$(uname -m)"
 
 case "${OS}-${ARCH}" in
   Linux-x86_64)  TARGET="x86_64-unknown-linux-gnu" ;;
-  Darwin-arm64)  TARGET="aarch64-apple-darwin" ;;
   *)
-    echo "Unsupported platform ${OS}-${ARCH}. Build from source with: cargo build --release"
+    echo "No prebuilt binary for ${OS}-${ARCH}. Build from source with: cargo build --release -p genos-guard -p genos-sentinel"
     exit 1
     ;;
 esac
 
-URL="https://github.com/${REPO}/releases/download/${VERSION}/genos-${VERSION}-${TARGET}.tar.gz"
+ARCHIVE="genos-${VERSION}-${TARGET}.tar.gz"
+URL="https://github.com/${REPO}/releases/download/${VERSION}/${ARCHIVE}"
+SHA_URL="${URL}.sha256"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Downloading GenOS ${VERSION} (${TARGET})..."
-curl -fsSL "$URL" -o "${TMP_DIR}/genos.tar.gz"
-tar -xzf "${TMP_DIR}/genos.tar.gz" -C "$TMP_DIR"
+curl -fsSL "$URL" -o "${TMP_DIR}/${ARCHIVE}"
+
+if curl -fsSL "$SHA_URL" -o "${TMP_DIR}/${ARCHIVE}.sha256" 2>/dev/null; then
+  echo "Verifying SHA-256 checksum..."
+  (cd "$TMP_DIR" && sha256sum -c "${ARCHIVE}.sha256")
+else
+  echo "WARNING: No .sha256 checksum file published for ${VERSION}; skipping digest verification."
+fi
+
+tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
 
 mkdir -p "$INSTALL_DIR"
 cp "${TMP_DIR}/genos-guard" "${INSTALL_DIR}/genos-guard"

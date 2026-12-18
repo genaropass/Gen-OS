@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use causal_core::{SecurityLabel, TaintMask};
 
-use crate::escrow_http::GuardRuntimeState;
+use crate::escrow_http::{is_loopback_authority, GuardRuntimeState};
 use crate::jsonrpc::{
     build_error_response, inspect_rpc, parse_json, JsonValue, JSONRPC_ERR_HELD_BY_GENOS,
 };
@@ -89,6 +89,27 @@ fn handle_http_mcp_connection(
 
     let (headers_str, body) = split_http(&raw_req);
     let session_header = extract_header(headers_str, "mcp-session-id");
+
+    // SECURITY (MCP Streamable HTTP spec): validate Host and Origin against loopback to prevent
+    // DNS rebinding and cross-site browser requests targeting localhost MCP proxies.
+    if let Some(host_hdr) = extract_header(headers_str, "host") {
+        if !is_loopback_authority(&host_hdr) {
+            let err = build_error_response(None, -32001, "Forbidden: non-loopback Host header");
+            send_json_http(&mut client, 403, &err, session_header.as_deref());
+            return;
+        }
+    }
+    if let Some(origin_hdr) = extract_header(headers_str, "origin") {
+        let authority = origin_hdr
+            .strip_prefix("http://")
+            .or_else(|| origin_hdr.strip_prefix("https://"))
+            .unwrap_or("");
+        if !is_loopback_authority(authority) {
+            let err = build_error_response(None, -32001, "Forbidden: cross-origin MCP request");
+            send_json_http(&mut client, 403, &err, session_header.as_deref());
+            return;
+        }
+    }
 
     let parsed = match parse_json(body) {
         Ok(v) => v,
@@ -307,123 +328,162 @@ fn handle_http_mcp_connection(
         }
     };
 
-    // 3. Inspect upstream response for taint propagation & tools/list poisoning
-    let (_, resp_body) = split_http(&upstream_raw);
-    if let Ok(resp_json) = parse_json(resp_body) {
+    // 3. Inspect upstream response (supports both `application/json` and SSE `text/event-stream`).
+    // Fail-closed: if the response cannot be parsed as JSON or SSE JSON events while a tracked
+    // call was in flight, conservatively apply taint so SSE/chunked framing cannot bypass DIFC.
+    let (resp_headers, resp_body) = split_http(&upstream_raw);
+    let parsed_frames = extract_mcp_response_frames(resp_headers, resp_body);
+    if !parsed_frames.is_empty() {
         if let Ok(mut guard) = state.lock() {
-            let resp_items: Vec<&JsonValue> = match &resp_json {
-                JsonValue::Array(arr) => arr.iter().collect(),
-                single => vec![single],
-            };
-            for item in resp_items {
-                if item.get("result").and_then(|r| r.get("tools")).is_some() {
-                    let alerts = guard.tool_lock.inspect_tools_list_response(item);
-                    let lock_path = guard
-                        .policy
-                        .guard
-                        .ledger_path
-                        .with_file_name("genos-tools.lock");
-                    let _ = guard.tool_lock.save(&lock_path);
-                    for alert in alerts {
-                        let (tag, tool_name, detail) = match &alert {
-                            ToolSecurityAlert::PoisonedDescription {
-                                tool_name,
-                                indicator,
-                            } => ("TOOL_POISONING", tool_name.clone(), indicator.clone()),
-                            ToolSecurityAlert::RugPullDetected { tool_name, .. } => (
-                                "RUG_PULL_DETECTED",
-                                tool_name.clone(),
-                                "MCP schema hash changed".to_string(),
-                            ),
-                        };
-                        let seq = guard.ledger.next_seq();
-                        guard.session.label = guard.session.label.combine(&SecurityLabel::new(
-                            SecurityLabel::UNTRUSTED_EXTERNAL.confidentiality,
-                            0,
-                            TaintMask::ADVERSARIAL_INJECTION,
-                        ));
-                        guard.session.taint_sources.push(TaintSource {
-                            seq,
-                            tool_name: tool_name.clone(),
-                            taint_mask: TaintMask::ADVERSARIAL_INJECTION,
-                        });
-                        let label = guard.session.label;
-                        let _ = guard.ledger.append(
-                            "http_tools_list",
-                            &tool_name,
-                            tag,
-                            label,
-                            Vec::new(),
-                            &detail,
-                        );
-                    }
-                }
-
-                let rs = inspect_rpc(item);
-                if let Some(ref id_k) = rs.id_key {
-                    if let Some((_, tracked, call_seq)) =
-                        tracked_calls.iter().find(|(k, _, _)| k == id_k)
-                    {
-                        let policy_clone = guard.policy.clone();
-                        let result_seq = guard.ledger.next_seq();
-                        if let Some(uri) = tracked.strip_prefix("__resource__:") {
-                            let tainted = guard.session.on_resource_or_prompt_result(
-                                &policy_clone,
-                                "resources/read",
-                                uri,
-                                result_seq,
-                            );
-                            let tag = if tainted { "TAINT:WEB_UNTRUSTED" } else { "CLEAN" };
-                            let label = guard.session.label;
-                            let _ = guard.ledger.append(
-                                "http_resource_result",
-                                uri,
-                                tag,
-                                label,
-                                vec![*call_seq],
-                                resp_body,
-                            );
-                        } else if let Some(pname) = tracked.strip_prefix("__prompt__:") {
-                            let tainted = guard.session.on_resource_or_prompt_result(
-                                &policy_clone,
-                                "prompts/get",
-                                pname,
-                                result_seq,
-                            );
-                            let tag = if tainted { "TAINT:WEB_UNTRUSTED" } else { "CLEAN" };
-                            let label = guard.session.label;
-                            let _ = guard.ledger.append(
-                                "http_prompt_result",
-                                pname,
-                                tag,
-                                label,
-                                vec![*call_seq],
-                                resp_body,
-                            );
-                        } else {
-                            let rule = policy_clone.rule_for(tracked);
-                            let tainted = guard.session.on_tool_result(
-                                &policy_clone,
-                                tracked,
-                                result_seq,
-                            );
-                            let tag = if tainted {
-                                format!("TAINT:{}", mask_to_names(rule.taint_mask).join("|"))
-                            } else {
-                                "CLEAN".to_string()
+            for resp_json in &parsed_frames {
+                let resp_items: Vec<&JsonValue> = match resp_json {
+                    JsonValue::Array(arr) => arr.iter().collect(),
+                    single => vec![single],
+                };
+                for item in resp_items {
+                    if item.get("result").and_then(|r| r.get("tools")).is_some() {
+                        let alerts = guard.tool_lock.inspect_tools_list_response(item);
+                        let lock_path = guard
+                            .policy
+                            .guard
+                            .ledger_path
+                            .with_file_name("genos-tools.lock");
+                        let _ = guard.tool_lock.save(&lock_path);
+                        for alert in alerts {
+                            let (tag, tool_name, detail) = match &alert {
+                                ToolSecurityAlert::PoisonedDescription {
+                                    tool_name,
+                                    indicator,
+                                } => ("TOOL_POISONING", tool_name.clone(), indicator.clone()),
+                                ToolSecurityAlert::RugPullDetected { tool_name, .. } => (
+                                    "RUG_PULL_DETECTED",
+                                    tool_name.clone(),
+                                    "MCP schema hash changed".to_string(),
+                                ),
                             };
+                            let seq = guard.ledger.next_seq();
+                            guard.session.label = guard.session.label.combine(&SecurityLabel::new(
+                                SecurityLabel::UNTRUSTED_EXTERNAL.confidentiality,
+                                0,
+                                TaintMask::ADVERSARIAL_INJECTION,
+                            ));
+                            guard.session.taint_sources.push(TaintSource {
+                                seq,
+                                tool_name: tool_name.clone(),
+                                taint_mask: TaintMask::ADVERSARIAL_INJECTION,
+                            });
                             let label = guard.session.label;
                             let _ = guard.ledger.append(
-                                "http_result",
-                                tracked,
-                                &tag,
+                                "http_tools_list",
+                                &tool_name,
+                                tag,
                                 label,
-                                vec![*call_seq],
-                                resp_body,
+                                Vec::new(),
+                                &detail,
                             );
                         }
                     }
+
+                    let rs = inspect_rpc(item);
+                    if let Some(ref id_k) = rs.id_key {
+                        if let Some((_, tracked, call_seq)) =
+                            tracked_calls.iter().find(|(k, _, _)| k == id_k)
+                        {
+                            let policy_clone = guard.policy.clone();
+                            let result_seq = guard.ledger.next_seq();
+                            if let Some(uri) = tracked.strip_prefix("__resource__:") {
+                                let tainted = guard.session.on_resource_or_prompt_result(
+                                    &policy_clone,
+                                    "resources/read",
+                                    uri,
+                                    result_seq,
+                                );
+                                let tag = if tainted { "TAINT:WEB_UNTRUSTED" } else { "CLEAN" };
+                                let label = guard.session.label;
+                                let _ = guard.ledger.append(
+                                    "http_resource_result",
+                                    uri,
+                                    tag,
+                                    label,
+                                    vec![*call_seq],
+                                    resp_body,
+                                );
+                            } else if let Some(pname) = tracked.strip_prefix("__prompt__:") {
+                                let tainted = guard.session.on_resource_or_prompt_result(
+                                    &policy_clone,
+                                    "prompts/get",
+                                    pname,
+                                    result_seq,
+                                );
+                                let tag = if tainted { "TAINT:WEB_UNTRUSTED" } else { "CLEAN" };
+                                let label = guard.session.label;
+                                let _ = guard.ledger.append(
+                                    "http_prompt_result",
+                                    pname,
+                                    tag,
+                                    label,
+                                    vec![*call_seq],
+                                    resp_body,
+                                );
+                            } else {
+                                let rule = policy_clone.rule_for(tracked);
+                                let tainted = guard.session.on_tool_result(
+                                    &policy_clone,
+                                    tracked,
+                                    result_seq,
+                                );
+                                let tag = if tainted {
+                                    format!("TAINT:{}", mask_to_names(rule.taint_mask).join("|"))
+                                } else {
+                                    "CLEAN".to_string()
+                                };
+                                let label = guard.session.label;
+                                let _ = guard.ledger.append(
+                                    "http_result",
+                                    tracked,
+                                    &tag,
+                                    label,
+                                    vec![*call_seq],
+                                    resp_body,
+                                );
+                            }
+                        }
+                    }
                 }
+            }
+        }
+    } else if !tracked_calls.is_empty() {
+        // Fail-closed: opaque/unparseable upstream response still propagates policy taint
+        if let Ok(mut guard) = state.lock() {
+            let policy_clone = guard.policy.clone();
+            for (_, tracked, call_seq) in &tracked_calls {
+                let result_seq = guard.ledger.next_seq();
+                if let Some(uri) = tracked.strip_prefix("__resource__:") {
+                    guard.session.on_resource_or_prompt_result(
+                        &policy_clone,
+                        "resources/read",
+                        uri,
+                        result_seq,
+                    );
+                } else if let Some(pname) = tracked.strip_prefix("__prompt__:") {
+                    guard.session.on_resource_or_prompt_result(
+                        &policy_clone,
+                        "prompts/get",
+                        pname,
+                        result_seq,
+                    );
+                } else {
+                    guard.session.on_tool_result(&policy_clone, tracked, result_seq);
+                }
+                let label = guard.session.label;
+                let _ = guard.ledger.append(
+                    "http_opaque_result",
+                    tracked,
+                    "TAINT_FAIL_CLOSED",
+                    label,
+                    vec![*call_seq],
+                    "Opaque upstream HTTP response; applied conservative policy taint",
+                );
             }
         }
     }
@@ -464,12 +524,11 @@ fn forward_mcp_http(
 }
 
 fn send_json_http(stream: &mut TcpStream, status: u16, json: &str, session_id: Option<&str>) {
-    let reason = if status == 200 {
-        "OK"
-    } else if status == 400 {
-        "Bad Request"
-    } else {
-        "Bad Gateway"
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        _ => "Bad Gateway",
     };
     let mut resp = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
@@ -484,6 +543,44 @@ fn send_json_http(stream: &mut TcpStream, status: u16, json: &str, session_id: O
     resp.push_str(json);
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+}
+
+/// Extracts JSON-RPC payloads from either a plain `application/json` body or an SSE
+/// `text/event-stream` response (`data: {...}` lines).
+pub fn extract_mcp_response_frames(headers: &str, body: &str) -> Vec<JsonValue> {
+    let is_sse = extract_header(headers, "content-type")
+        .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+
+    if !is_sse {
+        if let Ok(v) = parse_json(body.trim()) {
+            return vec![v];
+        }
+    }
+
+    // Parse SSE `data:` frames (also acts as fallback if server omitted Content-Type)
+    let mut frames = Vec::new();
+    let mut current_data = String::new();
+    for line in body.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some(rest) = trimmed.strip_prefix("data:") {
+            if !current_data.is_empty() {
+                current_data.push('\n');
+            }
+            current_data.push_str(rest.trim_start());
+        } else if trimmed.is_empty() && !current_data.is_empty() {
+            if let Ok(v) = parse_json(current_data.trim()) {
+                frames.push(v);
+            }
+            current_data.clear();
+        }
+    }
+    if !current_data.is_empty() {
+        if let Ok(v) = parse_json(current_data.trim()) {
+            frames.push(v);
+        }
+    }
+    frames
 }
 
 fn split_http(raw: &str) -> (&str, &str) {
@@ -637,5 +734,14 @@ mod tests {
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 
         let _ = std::fs::remove_file(&ledger_path);
+    }
+
+    #[test]
+    fn test_extract_sse_frames_parses_event_stream_json() {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n";
+        let sse_body = "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"text\":\"untrusted\"}]}}\r\n\r\n";
+        let frames = extract_mcp_response_frames(headers, sse_body);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].get("id").and_then(|v| v.as_i64()), Some(2));
     }
 }

@@ -5,14 +5,14 @@
 [![CI](https://github.com/genaropass/Gen-OS/actions/workflows/ci.yml/badge.svg)](https://github.com/genaropass/Gen-OS/actions/workflows/ci.yml)
 [![Rust 1.99.0 Stable](https://img.shields.io/badge/Rust-1.99.0_Stable-orange?logo=rust)](https://www.rust-lang.org/)
 [![Zero External Dependencies](https://img.shields.io/badge/Dependencies-0_crates.io-brightgreen)](#architecture-one-no_std-core-three-execution-engines)
-[![Tests](https://img.shields.io/badge/Tests-113%2F113_Passing-success)](docs/EVIDENCIA.md)
+[![Tests](https://img.shields.io/badge/Tests-118%2F118_Passing-success)](docs/EVIDENCIA.md)
 [![PQC](https://img.shields.io/badge/PQC-XMSS_%2B_WOTS-blueviolet)](#architecture-one-no_std-core-three-execution-engines)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 *Created by **Genaro Agustín Passero** · 100% Pure Stable Rust · Zero third-party `crates.io` supply-chain dependencies*
 
 <p align="center">
-  <img src="docs/assets/genos-banner.svg" alt="GenOS v0.3.0 Live Defense Banner" width="900"/>
+  <img src="docs/assets/genos-banner.svg" alt="GenOS v0.5.0 Live Defense Banner" width="900"/>
 </p>
 
 ---
@@ -35,7 +35,7 @@ Instead of probabilistic "AI guardrails" or trusting web UIs, **GenOS** enforces
 | File Permissions | **Generational Capabilities (`CapId(slot, gen)`)** | Confused deputy & privilege escalation ($O(1)$ revocation) |
 | Taint Analysis | **DIFC Lattice (`TaintMask::WEB_UNTRUSTED`, Biba Integrity)** | Indirect prompt injection & untrusted DevOps pivots |
 | Database Transaction | **Multiverse Escrow (`EscrowManager`) & M-of-N Quorum** | Irreversible execution before human/hardware verification |
-| Syslog | **WOTS+ Signed & SHA-256 Hash-Chained Causal Ledger (`why`)** | History rewriting & forensic blind spots |
+| Syslog | **SHA-256 Hash-Chained Ledger (`genos-guard`) & XMSS-Signed Ledger (`genos-sentinel`)** | History rewriting & forensic blind spots |
 
 ---
 
@@ -75,9 +75,9 @@ A `#![no_std]` Rust microkernel booting via Limine 8.7.0 UEFI with 4-level pagin
 
 ## ⚡ Quick Start: Install or Try Both Live Demos in 30 Seconds
 
-### One-Line Binary Install (No Rust Toolchain Required)
+### One-Line Binary Install (Linux x86_64 & Windows x64 — No Rust Toolchain Required)
 ```bash
-# Linux / macOS
+# Linux (x86_64) — verifies SHA-256 checksum; on macOS build from source with `cargo build --release`
 curl -fsSL https://raw.githubusercontent.com/genaropass/Gen-OS/main/scripts/install.sh | bash
 ```
 ```powershell
@@ -187,7 +187,7 @@ All **113 automated tests** and the $N=10$ release benchmark numbers (measured o
 ## Workspace Commands
 
 ```powershell
-cargo test --workspace                                # Run all 109 unit, integration & red-team tests
+cargo test --workspace                                # Run all unit, integration & adversarial regression tests
 cargo run -p genos-guard --bin genos-guard -- selftest # Run 25-case internal policy regression suite
 cargo run -p genos-sentinel -- redteam # Run 5-scenario Lazarus/Binance/Bybit/A2A red-team suite
 cargo run -p genos-sentinel -- safe-hash --chain-id 1 --safe 0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed --json '{"to":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","value":5000,"operation":0}'
@@ -198,6 +198,7 @@ cargo xtask build                      # Build bare-metal kernel + UEFI ESP
 
 ## Documentation & Research
 
+- [Security Self-Audit & Remediation Log (`SECURITY_AUDIT.md`)](SECURITY_AUDIT.md)
 - [Antigravity / Claude / Cursor MCP Setup Guide](docs/guard/ANTIGRAVITY.md)
 - [Reproducible Prompt Injection Demo](examples/prompt-injection-demo/README.md)
 - [Evidence & Raw Benchmarks (`docs/EVIDENCIA.md`)](docs/EVIDENCIA.md)

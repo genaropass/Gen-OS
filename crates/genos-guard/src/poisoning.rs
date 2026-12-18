@@ -177,6 +177,40 @@ impl ToolManifestLock {
     }
 }
 
+/// Returns a sanitized `tools/list` JSON response with any flagged (poisoned or rug-pulled)
+/// tool definitions removed so malicious prompt instructions never reach the LLM context.
+pub fn strip_flagged_tools_from_response(
+    response: &JsonValue,
+    alerts: &[ToolSecurityAlert],
+) -> Option<String> {
+    if alerts.is_empty() {
+        return None;
+    }
+    let flagged: Vec<&str> = alerts
+        .iter()
+        .map(|a| match a {
+            ToolSecurityAlert::PoisonedDescription { tool_name, .. }
+            | ToolSecurityAlert::RugPullDetected { tool_name, .. } => tool_name.as_str(),
+        })
+        .collect();
+
+    let mut cloned = response.clone();
+    if let JsonValue::Object(ref mut root) = cloned {
+        if let Some(JsonValue::Object(ref mut result)) = root.get_mut("result") {
+            if let Some(JsonValue::Array(ref mut tools)) = result.get_mut("tools") {
+                tools.retain(|t| {
+                    t.get("name")
+                        .and_then(|n| n.as_str())
+                        .map(|n| !flagged.contains(&n))
+                        .unwrap_or(false)
+                });
+                return Some(cloned.to_json_line());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

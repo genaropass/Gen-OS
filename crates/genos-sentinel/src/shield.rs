@@ -206,10 +206,15 @@ pub enum PeerOriginKind {
     InteractiveDevOpsSession,
 }
 
+/// Maximum permitted forward jump for monotonic anti-replay nonces (prevents `u64::MAX` DoS).
+pub const MAX_NONCE_JUMP: u64 = 10_000;
+
 /// Registered peer identity in GenOS Shield.
 #[derive(Debug, Clone)]
 pub struct RegisteredPeer {
     pub peer_id: String,
+    /// Pinned public key roots authorized to sign envelopes for this peer (fail-closed if empty).
+    pub trusted_pubkey_roots: Vec<[u8; 32]>,
     pub allowed_subnets: Vec<Ipv4Cidr>,
     pub allowed_binary_hashes: Vec<[u8; 32]>,
     pub origin_kind: PeerOriginKind,
@@ -298,8 +303,10 @@ pub enum ShieldError {
     BinaryNotAllowedForPeer { peer_id: String },
     InvalidBinarySignature { binary_name: String },
     ReplayNonceDetected { peer_id: String, provided: u64, last_seen: u64 },
+    NonceJumpTooLarge { peer_id: String, provided: u64, last_seen: u64 },
     EnvelopeExpired { now_secs: u64, expiry_secs: u64 },
     PayloadHashMismatch,
+    UntrustedPeerKey { peer_id: String },
     InvalidEnvelopeSignature { peer_id: String },
 }
 
@@ -364,7 +371,7 @@ impl GenosShield {
         self.binary_registry
             .verify_binary_hash(&envelope.binary_sha256)?;
 
-        // 4. Lookup peer identity
+        // 4. Lookup peer identity BEFORE accepting the signer key
         let peer = self
             .peers
             .get_mut(&envelope.peer_id)
@@ -374,6 +381,17 @@ impl GenosShield {
 
         if !peer.active {
             return Err(ShieldError::UnknownOrRevokedPeer {
+                peer_id: envelope.peer_id.clone(),
+            });
+        }
+
+        // 4b. Verify the envelope's public key root is pinned to this registered peer
+        // (prevents attacker-supplied keypair impersonation).
+        if !peer
+            .trusted_pubkey_roots
+            .contains(&envelope.signer_pubkey.root)
+        {
+            return Err(ShieldError::UntrustedPeerKey {
                 peer_id: envelope.peer_id.clone(),
             });
         }
@@ -406,9 +424,16 @@ impl GenosShield {
             });
         }
 
-        // 8. Enforce strict monotonic anti-replay nonce
+        // 8. Enforce strict monotonic anti-replay nonce with bounded forward jump
         if envelope.nonce <= peer.last_nonce {
             return Err(ShieldError::ReplayNonceDetected {
+                peer_id: envelope.peer_id.clone(),
+                provided: envelope.nonce,
+                last_seen: peer.last_nonce,
+            });
+        }
+        if envelope.nonce.saturating_sub(peer.last_nonce) > MAX_NONCE_JUMP {
+            return Err(ShieldError::NonceJumpTooLarge {
                 peer_id: envelope.peer_id.clone(),
                 provided: envelope.nonce,
                 last_seen: peer.last_nonce,
@@ -446,8 +471,12 @@ mod tests {
         let bin_hash = manifest.binary_sha256;
         shield.binary_registry.register_manifest(manifest).unwrap();
 
+        let kp1 = PqcKeyPair::from_seed(*b"PEER_SESSION_SEED_00000000000001");
+        let kp2 = PqcKeyPair::from_seed(*b"PEER_SESSION_SEED_00000000000002");
+
         shield.register_peer(RegisteredPeer {
             peer_id: "node-1".to_string(),
+            trusted_pubkey_roots: vec![kp1.public_key().root, kp2.public_key().root],
             allowed_subnets: vec![Ipv4Cidr::new([10, 0, 0, 0], 24)],
             allowed_binary_hashes: vec![bin_hash],
             origin_kind: PeerOriginKind::AutomatedProductionService,
@@ -456,7 +485,6 @@ mod tests {
         });
 
         let payload = b"tx_payload";
-        let kp1 = PqcKeyPair::from_seed(*b"PEER_SESSION_SEED_00000000000001");
         let env1 = SignedPeerEnvelope::sign_new(
             "node-1",
             [10, 0, 0, 5],
@@ -472,6 +500,25 @@ mod tests {
             PeerOriginKind::AutomatedProductionService
         );
 
+        // Attacker with unregistered keypair cannot impersonate node-1 even with valid IP & binary hash
+        let attacker_kp = PqcKeyPair::from_seed(*b"ATTACKER_UNREGISTERED_KEY_SEED01");
+        let forged_env = SignedPeerEnvelope::sign_new(
+            "node-1",
+            [10, 0, 0, 5],
+            bin_hash,
+            2,
+            1_010,
+            60,
+            payload,
+            &attacker_kp,
+        );
+        assert_eq!(
+            shield.verify_incoming_request(&forged_env, payload, 1_011).unwrap_err(),
+            ShieldError::UntrustedPeerKey {
+                peer_id: "node-1".to_string()
+            }
+        );
+
         // Replaying the exact same envelope (nonce=1) is rejected
         assert_eq!(
             shield.verify_incoming_request(&env1, payload, 1_011).unwrap_err(),
@@ -483,7 +530,6 @@ mod tests {
         );
 
         // Expired envelope (now_secs = 2_000 > 1_000 + 60) is rejected
-        let kp2 = PqcKeyPair::from_seed(*b"PEER_SESSION_SEED_00000000000002");
         let env2 = SignedPeerEnvelope::sign_new(
             "node-1",
             [10, 0, 0, 5],

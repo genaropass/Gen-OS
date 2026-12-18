@@ -130,12 +130,15 @@ pub fn escape_json_str(s: &str, out: &mut String) {
     }
 }
 
-/// Parses a single JSON string into a `JsonValue`.
+const MAX_JSON_DEPTH: usize = 64;
+
+/// Parses a single JSON string into a `JsonValue` (strict mode: rejects duplicate keys,
+/// invalid Unicode surrogates, and excessive nesting depth to prevent parser differentials).
 pub fn parse_json(input: &str) -> Result<JsonValue, String> {
     let chars: Vec<char> = input.chars().collect();
     let mut pos = 0;
     skip_ws(&chars, &mut pos);
-    let val = parse_value(&chars, &mut pos)?;
+    let val = parse_value(&chars, &mut pos, 0)?;
     skip_ws(&chars, &mut pos);
     if pos < chars.len() {
         return Err(format!("Trailing characters at position {}", pos));
@@ -149,15 +152,18 @@ fn skip_ws(chars: &[char], pos: &mut usize) {
     }
 }
 
-fn parse_value(chars: &[char], pos: &mut usize) -> Result<JsonValue, String> {
+fn parse_value(chars: &[char], pos: &mut usize, depth: usize) -> Result<JsonValue, String> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("JSON nesting depth limit exceeded".to_string());
+    }
     skip_ws(chars, pos);
     if *pos >= chars.len() {
         return Err("Unexpected end of JSON input".to_string());
     }
     match chars[*pos] {
         '"' => Ok(JsonValue::Str(parse_string(chars, pos)?)),
-        '{' => parse_object(chars, pos),
-        '[' => parse_array(chars, pos),
+        '{' => parse_object(chars, pos, depth + 1),
+        '[' => parse_array(chars, pos, depth + 1),
         't' | 'f' => parse_bool(chars, pos),
         'n' => parse_null(chars, pos),
         '-' | '0'..='9' => parse_number(chars, pos),
@@ -200,9 +206,10 @@ fn parse_string(chars: &[char], pos: &mut usize) -> Result<String, String> {
                     *pos += 4;
                     let code = u32::from_str_radix(&hex, 16)
                         .map_err(|_| format!("Invalid hex in \\u{}", hex))?;
-                    if let Some(ch) = char::from_u32(code) {
-                        out.push(ch);
-                    }
+                    let ch = char::from_u32(code).ok_or_else(|| {
+                        format!("Invalid or unpaired Unicode surrogate \\u{}", hex)
+                    })?;
+                    out.push(ch);
                 }
                 other => out.push(other),
             }
@@ -213,7 +220,7 @@ fn parse_string(chars: &[char], pos: &mut usize) -> Result<String, String> {
     Err("Unterminated JSON string".to_string())
 }
 
-fn parse_object(chars: &[char], pos: &mut usize) -> Result<JsonValue, String> {
+fn parse_object(chars: &[char], pos: &mut usize, depth: usize) -> Result<JsonValue, String> {
     *pos += 1; // consume '{'
     skip_ws(chars, pos);
     let mut map = BTreeMap::new();
@@ -229,7 +236,10 @@ fn parse_object(chars: &[char], pos: &mut usize) -> Result<JsonValue, String> {
             return Err(format!("Expected ':' after object key at pos {}", *pos));
         }
         *pos += 1;
-        let val = parse_value(chars, pos)?;
+        let val = parse_value(chars, pos, depth)?;
+        if map.contains_key(&key) {
+            return Err(format!("Duplicate JSON object key '{}' rejected (fail-closed)", key));
+        }
         map.insert(key, val);
         skip_ws(chars, pos);
         match chars.get(*pos) {
@@ -245,7 +255,7 @@ fn parse_object(chars: &[char], pos: &mut usize) -> Result<JsonValue, String> {
     }
 }
 
-fn parse_array(chars: &[char], pos: &mut usize) -> Result<JsonValue, String> {
+fn parse_array(chars: &[char], pos: &mut usize, depth: usize) -> Result<JsonValue, String> {
     *pos += 1; // consume '['
     skip_ws(chars, pos);
     let mut items = Vec::new();
@@ -254,7 +264,7 @@ fn parse_array(chars: &[char], pos: &mut usize) -> Result<JsonValue, String> {
         return Ok(JsonValue::Array(items));
     }
     loop {
-        let val = parse_value(chars, pos)?;
+        let val = parse_value(chars, pos, depth)?;
         items.push(val);
         skip_ws(chars, pos);
         match chars.get(*pos) {
@@ -439,5 +449,16 @@ mod tests {
             err.get("message").unwrap().as_str(),
             Some("Blocked by GenOS Guard")
         );
+    }
+
+    #[test]
+    fn test_strict_json_rejects_duplicate_keys_and_unpaired_surrogates() {
+        // Duplicate object key (parser-differential smuggling) MUST fail closed
+        assert!(parse_json(r#"{"method":"tools/list","method":"tools/call"}"#).is_err());
+        // Unpaired UTF-16 surrogate MUST fail closed
+        assert!(parse_json(r#"{"text":"\uD800"}"#).is_err());
+        // Excessive nesting MUST fail closed
+        let deep = format!("{}{}", "[".repeat(80), "]".repeat(80));
+        assert!(parse_json(&deep).is_err());
     }
 }

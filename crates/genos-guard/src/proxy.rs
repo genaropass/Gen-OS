@@ -16,7 +16,7 @@ use crate::escrow_http::{generate_session_token, spawn_approval_http_server, Gua
 use crate::jsonrpc::{
     build_error_response, inspect_rpc, parse_json, JsonValue, JSONRPC_ERR_HELD_BY_GENOS,
 };
-use crate::poisoning::ToolSecurityAlert;
+use crate::poisoning::{strip_flagged_tools_from_response, ToolSecurityAlert};
 use crate::policy::{mask_to_names, Policy};
 use crate::session::{decide_with_args, Decision, TaintSource};
 use causal_core::{SecurityLabel, TaintMask};
@@ -161,9 +161,17 @@ fn handle_client_to_server_line(
 ) -> Option<thread::JoinHandle<()>> {
     let parsed = match parse_json(raw_line) {
         Ok(val) => val,
-        Err(_) => {
-            // Forward non-JSON or malformed lines transparently so the MCP server can reply with its own parse error
-            forward_to_child(child_stdin, raw_line);
+        Err(e) => {
+            // SECURITY (fail-closed): never forward unparseable JSON to the MCP server,
+            // as parser differentials (e.g. NaN, duplicate keys, unpaired surrogates) could
+            // allow an attacker to smuggle a tool call past GenOS inspection.
+            eprintln!("[genos-guard] BLOCKED unparseable JSON-RPC line (fail-closed): {}", e);
+            let err_line = build_error_response(
+                None,
+                -32700,
+                &format!("Blocked by GenOS Guard (strict JSON parse error): {}", e),
+            );
+            write_to_host(host_stdout, &err_line);
             return None;
         }
     };
@@ -208,20 +216,48 @@ fn handle_client_to_server_line(
                 write_to_host(host_stdout, &resp_array);
                 return None;
             }
-            // Register inflight tracking for clean batch items
+            // Record & register inflight tracking for clean batch items
             for item in items {
                 let s = inspect_rpc(item);
-                if let Some(id_key) = s.id_key {
-                    if let Some(tc) = s.tool_call {
-                        guard.inflight_calls.insert(id_key, (tc.tool_name, 0));
-                    } else if let Some(uri) = s.resource_uri {
+                let label = guard.session.label;
+                let causes = guard.session.cause_seqs();
+                if let Some(tc) = s.tool_call {
+                    let seq = guard
+                        .ledger
+                        .append(
+                            "batch_call",
+                            &tc.tool_name,
+                            "ALLOW",
+                            label,
+                            causes,
+                            &tc.arguments_json,
+                        )
+                        .map(|e| e.seq)
+                        .unwrap_or(0);
+                    if let Some(id_key) = s.id_key {
+                        guard.inflight_calls.insert(id_key, (tc.tool_name, seq));
+                    }
+                } else if let Some(uri) = s.resource_uri {
+                    let seq = guard
+                        .ledger
+                        .append("resources/read", &uri, "ALLOW", label, causes, raw_line)
+                        .map(|e| e.seq)
+                        .unwrap_or(0);
+                    if let Some(id_key) = s.id_key {
                         guard
                             .inflight_calls
-                            .insert(id_key, (format!("__resource__:{}", uri), 0));
-                    } else if let Some(pname) = s.prompt_name {
+                            .insert(id_key, (format!("__resource__:{}", uri), seq));
+                    }
+                } else if let Some(pname) = s.prompt_name {
+                    let seq = guard
+                        .ledger
+                        .append("prompts/get", &pname, "ALLOW", label, causes, raw_line)
+                        .map(|e| e.seq)
+                        .unwrap_or(0);
+                    if let Some(id_key) = s.id_key {
                         guard
                             .inflight_calls
-                            .insert(id_key, (format!("__prompt__:{}", pname), 0));
+                            .insert(id_key, (format!("__prompt__:{}", pname), seq));
                     }
                 }
             }
@@ -374,9 +410,12 @@ fn handle_client_to_server_line(
             );
             drop(guard);
 
+            // SECURITY: never re-print the approval token per held call — MCP hosts persist
+            // server stderr to log files that a filesystem-capable agent could read back.
+            let _ = token;
             eprintln!(
-                "[genos-guard] ESCROW branch=#{} staged for tool '{}'. Approve via UI http://127.0.0.1:{}/?token={} or CLI `genos-guard approve {} --port {} --token {}`",
-                branch_id, tc.tool_name, bound_port, token, branch_id, bound_port, token
+                "[genos-guard] ESCROW branch=#{} staged for tool '{}'. Approve in the Escrow UI on 127.0.0.1:{} (URL printed once at startup) or `genos-guard approve {} --port {} --token <TOKEN>`",
+                branch_id, tc.tool_name, bound_port, branch_id, bound_port
             );
 
             let state_clone = Arc::clone(runtime_state);
@@ -501,7 +540,12 @@ fn handle_server_to_client_line(
         }
 
         if summary.is_response {
-            process_single_server_response(&parsed, &summary, raw_line, runtime_state);
+            if let Some(sanitized) =
+                process_single_server_response(&parsed, &summary, raw_line, runtime_state)
+            {
+                write_to_host(host_stdout, &sanitized);
+                return;
+            }
         }
     }
 
@@ -513,7 +557,8 @@ fn process_single_server_response(
     summary: &crate::jsonrpc::RpcSummary,
     raw_line: &str,
     runtime_state: &Arc<Mutex<GuardRuntimeState>>,
-) {
+) -> Option<String> {
+    let mut sanitized_override: Option<String> = None;
     // Inspect `tools/list` responses for MCP Tool Poisoning & Rug Pulls
     if parsed
         .get("result")
@@ -522,6 +567,9 @@ fn process_single_server_response(
     {
         if let Ok(mut guard) = runtime_state.lock() {
             let alerts = guard.tool_lock.inspect_tools_list_response(parsed);
+            if !alerts.is_empty() {
+                sanitized_override = strip_flagged_tools_from_response(parsed, &alerts);
+            }
             let lock_path = guard
                 .policy
                 .guard
@@ -655,6 +703,7 @@ fn process_single_server_response(
             }
         }
     }
+    sanitized_override
 }
 
 fn forward_to_child(child_stdin: &Arc<Mutex<ChildStdin>>, line: &str) {

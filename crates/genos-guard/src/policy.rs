@@ -50,6 +50,15 @@ pub struct ToolRule {
     pub taint_mask: u32,
     pub taint_names: Vec<String>,
     pub mutating: bool,
+    /// True if this tool sends data over the network (e.g. `fetch_url`, `http_get`, `send_email`).
+    /// Egress tools are treated as exfiltration sinks: held in Escrow when the session is
+    /// tainted OR has elevated confidentiality, and always scanned by DLP.
+    pub egress: bool,
+    /// True if this tool reads sensitive/confidential local data (raises session confidentiality).
+    pub confidential: bool,
+    /// True if this tool is allowed to use `defaults.safe_write_paths` while tainted.
+    /// Never enabled for shell/egress/unknown tools.
+    pub allow_safe_write_paths: bool,
     pub is_default_fallback: bool,
 }
 
@@ -81,31 +90,43 @@ impl Policy {
             Tool,
         }
 
-        let mut current_section = Section::None;
-        let mut current_tool: Option<(Option<String>, Option<u32>, Vec<String>, Option<bool>)> =
-            None;
+        struct PendingTool {
+            name: Option<String>,
+            taint_mask: Option<u32>,
+            taint_names: Vec<String>,
+            mutating: Option<bool>,
+            egress: Option<bool>,
+            confidential: Option<bool>,
+            allow_safe_write_paths: Option<bool>,
+        }
 
-        let flush_tool =
-            |tool_state: &mut Option<(Option<String>, Option<u32>, Vec<String>, Option<bool>)>,
-             tools_map: &mut BTreeMap<String, ToolRule>|
-             -> Result<(), String> {
-                if let Some((name_opt, mask_opt, names, mut_opt)) = tool_state.take() {
-                    let name = name_opt
-                        .ok_or_else(|| "[[tool]] block is missing required 'name' field".to_string())?;
-                    if name.trim().is_empty() {
-                        return Err("[[tool]] 'name' cannot be empty".to_string());
-                    }
-                    let rule = ToolRule {
-                        name: name.clone(),
-                        taint_mask: mask_opt.unwrap_or(TaintMask::CLEAN),
-                        taint_names: names,
-                        mutating: mut_opt.unwrap_or(true), // Fail-closed if omitted
-                        is_default_fallback: false,
-                    };
-                    tools_map.insert(name, rule);
+        let mut current_section = Section::None;
+        let mut current_tool: Option<PendingTool> = None;
+
+        let flush_tool = |tool_state: &mut Option<PendingTool>,
+                          tools_map: &mut BTreeMap<String, ToolRule>|
+         -> Result<(), String> {
+            if let Some(pt) = tool_state.take() {
+                let name = pt
+                    .name
+                    .ok_or_else(|| "[[tool]] block is missing required 'name' field".to_string())?;
+                if name.trim().is_empty() {
+                    return Err("[[tool]] 'name' cannot be empty".to_string());
                 }
-                Ok(())
-            };
+                let rule = ToolRule {
+                    name: name.clone(),
+                    taint_mask: pt.taint_mask.unwrap_or(TaintMask::CLEAN),
+                    taint_names: pt.taint_names,
+                    mutating: pt.mutating.unwrap_or(true), // Fail-closed if omitted
+                    egress: pt.egress.unwrap_or(false),
+                    confidential: pt.confidential.unwrap_or(false),
+                    allow_safe_write_paths: pt.allow_safe_write_paths.unwrap_or(false),
+                    is_default_fallback: false,
+                };
+                tools_map.insert(name, rule);
+            }
+            Ok(())
+        };
 
         for (idx, raw_line) in input.lines().enumerate() {
             let line_no = idx + 1;
@@ -125,7 +146,15 @@ impl Policy {
             } else if line == "[[tool]]" {
                 flush_tool(&mut current_tool, &mut policy.tools)?;
                 current_section = Section::Tool;
-                current_tool = Some((None, None, Vec::new(), None));
+                current_tool = Some(PendingTool {
+                    name: None,
+                    taint_mask: None,
+                    taint_names: Vec::new(),
+                    mutating: None,
+                    egress: None,
+                    confidential: None,
+                    allow_safe_write_paths: None,
+                });
                 continue;
             } else if line.starts_with('[') {
                 return Err(format!("Line {}: Unknown section '{}'", line_no, line));
@@ -197,15 +226,24 @@ impl Policy {
                     let state = current_tool.as_mut().unwrap();
                     match key {
                         "name" => {
-                            state.0 = Some(parse_toml_string(val, line_no)?);
+                            state.name = Some(parse_toml_string(val, line_no)?);
                         }
                         "taint" | "taints" => {
                             let (mask, names) = parse_taint_array(val, line_no)?;
-                            state.1 = Some(mask);
-                            state.2 = names;
+                            state.taint_mask = Some(mask);
+                            state.taint_names = names;
                         }
                         "mutating" => {
-                            state.3 = Some(parse_toml_bool(val, line_no)?);
+                            state.mutating = Some(parse_toml_bool(val, line_no)?);
+                        }
+                        "egress" => {
+                            state.egress = Some(parse_toml_bool(val, line_no)?);
+                        }
+                        "confidential" => {
+                            state.confidential = Some(parse_toml_bool(val, line_no)?);
+                        }
+                        "allow_safe_write_paths" => {
+                            state.allow_safe_write_paths = Some(parse_toml_bool(val, line_no)?);
                         }
                         other => {
                             return Err(format!(
@@ -233,6 +271,9 @@ impl Policy {
                 taint_mask: self.defaults.unknown_tool_taint_mask,
                 taint_names: mask_to_names(self.defaults.unknown_tool_taint_mask),
                 mutating: self.defaults.unknown_tool_mutating,
+                egress: self.defaults.unknown_tool_mutating,
+                confidential: false,
+                allow_safe_write_paths: false,
                 is_default_fallback: true,
             }
         }

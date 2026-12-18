@@ -250,11 +250,50 @@ fn handle_http_connection(
         }
     }
     let query_params = parse_query_params(query);
+    // State-changing POST endpoints REQUIRE the `X-Genos-Token` header (never query string):
+    // custom headers cannot be set by cross-site HTML forms, and tokens stay out of URLs/logs.
+    if method == "POST" && header_token.is_none() {
+        return send_http_response(
+            &mut stream,
+            401,
+            "application/json",
+            r#"{"error":"Unauthorized: POST requires X-Genos-Token header"}"#,
+        );
+    }
     let provided_token = header_token
         .or_else(|| query_params.get("token").cloned())
         .unwrap_or_default();
 
-    if provided_token != expected_token {
+    // Anti-CSRF / DNS-rebinding: browsers always send `Origin` on cross-site POST/fetch.
+    // Reject any request whose `Origin` or `Host` is not loopback.
+    let mut origin_hdr: Option<String> = None;
+    let mut host_hdr: Option<String> = None;
+    for hline in header_part.lines().skip(1) {
+        if let Some((k, v)) = hline.split_once(':') {
+            let k = k.trim();
+            if k.eq_ignore_ascii_case("origin") {
+                origin_hdr = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("host") {
+                host_hdr = Some(v.trim().to_string());
+            }
+        }
+    }
+    if let Some(h) = &host_hdr {
+        if !is_loopback_authority(h) {
+            return send_http_response(&mut stream, 403, "application/json", r#"{"error":"Forbidden: non-loopback Host"}"#);
+        }
+    }
+    if let Some(o) = &origin_hdr {
+        let authority = o
+            .strip_prefix("http://")
+            .or_else(|| o.strip_prefix("https://"))
+            .unwrap_or("");
+        if !is_loopback_authority(authority) {
+            return send_http_response(&mut stream, 403, "application/json", r#"{"error":"Forbidden: cross-origin request"}"#);
+        }
+    }
+
+    if !constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes()) {
         return send_http_response(
             &mut stream,
             401,
@@ -265,8 +304,15 @@ fn handle_http_connection(
 
     match (method, path) {
         ("GET", "/") => {
-            let html = render_dashboard_html(expected_token);
-            send_http_response(&mut stream, 200, "text/html; charset=utf-8", &html)
+            let nonce = generate_session_token();
+            let html = render_dashboard_html(expected_token, &nonce);
+            send_http_response_with_nonce(
+                &mut stream,
+                200,
+                "text/html; charset=utf-8",
+                &html,
+                Some(&nonce),
+            )
         }
         ("GET", "/api/pending") => {
             let json = {
@@ -396,6 +442,45 @@ fn handle_http_connection(
     }
 }
 
+/// Returns true if `authority` (`host[:port]`) refers to the loopback interface.
+pub fn is_loopback_authority(authority: &str) -> bool {
+    let a = authority.trim();
+    let host = if let Some(rest) = a.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        a.rsplit_once(':').map(|(h, _)| h).unwrap_or(a)
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// Constant-time byte comparison (prevents token timing side channels).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// HTML-escapes untrusted text for safe server-side embedding.
+pub fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn parse_query_params(query: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for pair in query.split('&') {
@@ -412,19 +497,38 @@ fn send_http_response(
     content_type: &str,
     body: &str,
 ) -> Result<(), String> {
+    send_http_response_with_nonce(stream, status, content_type, body, None)
+}
+
+fn send_http_response_with_nonce(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+    script_nonce: Option<&str>,
+) -> Result<(), String> {
     let status_text = match status {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         _ => "Internal Server Error",
     };
+    let script_src = match script_nonce {
+        Some(n) => format!("'nonce-{}'", n),
+        None => "'none'".to_string(),
+    };
     let resp = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
+Content-Security-Policy: default-src 'none'; script-src {}; style-src 'unsafe-inline'; connect-src 'self'; img-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
+X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n\
+Connection: close\r\n\r\n{}",
         status,
         status_text,
         content_type,
         body.len(),
+        script_src,
         body
     );
     stream
@@ -433,7 +537,13 @@ fn send_http_response(
         .map_err(|e| e.to_string())
 }
 
-fn render_dashboard_html(token: &str) -> String {
+fn render_dashboard_html(token: &str, nonce: &str) -> String {
+    // SECURITY: every attacker-influenced field (tool name, arguments, reason, why-tree)
+    // is rendered exclusively via `textContent` (never `innerHTML`), the page runs under a
+    // strict nonce-based CSP (no inline event handlers, no images), and the token is only
+    // sent in the `X-Genos-Token` header for state-changing requests.
+    let token = html_escape(token);
+    let nonce = html_escape(nonce);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -447,7 +557,7 @@ fn render_dashboard_html(token: &str) -> String {
   .clean {{ background: #238636; color: #fff; }}
   .tainted {{ background: #da3633; color: #fff; }}
   .card {{ background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 1rem; margin-top: 1rem; }}
-  pre {{ background: #010409; padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.82rem; color: #79c0ff; }}
+  pre {{ background: #010409; padding: 0.75rem; border-radius: 6px; overflow-x: auto; font-size: 0.82rem; color: #79c0ff; white-space: pre-wrap; word-break: break-all; }}
   button {{ border: none; padding: 0.5rem 1rem; border-radius: 6px; font-weight: 600; cursor: pointer; margin-right: 0.5rem; }}
   .btn-approve {{ background: #238636; color: white; }}
   .btn-deny {{ background: #da3633; color: white; }}
@@ -458,52 +568,67 @@ fn render_dashboard_html(token: &str) -> String {
   <h1>GenOS Guard — Multiverse Escrow Console</h1>
   <div id="status">Loading session status...</div>
   <div style="margin-top:0.75rem;">
-    <button class="btn-reset" onclick="resetSession()">Reset Session (Declassify Taint)</button>
+    <button class="btn-reset" id="reset-btn">Reset Session (Declassify Taint)</button>
   </div>
   <div id="list"></div>
-<script>
-const TOKEN = "{token}";
-async function refresh() {{
-  const res = await fetch(`/api/pending?token=${{TOKEN}}`);
-  const data = await res.json();
-  const st = document.getElementById('status');
-  if (data.tainted) {{
-    st.innerHTML = `Session Status: <span class="badge tainted">TAINTED (${{data.taints.join(', ')}}) — Integrity ${{data.integrity}}</span>`;
-  }} else {{
-    st.innerHTML = `Session Status: <span class="badge clean">CLEAN — Integrity ${{data.integrity}}</span>`;
+<script nonce="{nonce}">
+(function () {{
+  'use strict';
+  const TOKEN = "{token}";
+  const H = {{ 'X-Genos-Token': TOKEN, 'Content-Type': 'application/json' }};
+  function el(tag, cls, text) {{
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined) e.textContent = String(text);
+    return e;
   }}
-  const list = document.getElementById('list');
-  if (!data.pending.length) {{
-    list.innerHTML = '<div class="card">No pending tool calls held in Escrow.</div>';
-    return;
+  async function refresh() {{
+    const res = await fetch('/api/pending', {{ headers: H }});
+    const data = await res.json();
+    const st = document.getElementById('status');
+    st.replaceChildren();
+    st.appendChild(document.createTextNode('Session Status: '));
+    st.appendChild(data.tainted
+      ? el('span', 'badge tainted', 'TAINTED (' + data.taints.join(', ') + ') — Integrity ' + data.integrity)
+      : el('span', 'badge clean', 'CLEAN — Integrity ' + data.integrity));
+    const list = document.getElementById('list');
+    list.replaceChildren();
+    if (!data.pending.length) {{
+      list.appendChild(el('div', 'card', 'No pending tool calls held in Escrow.'));
+      return;
+    }}
+    for (const item of data.pending) {{
+      const card = el('div', 'card');
+      card.appendChild(el('h3', null, 'Escrow #' + item.id + ' — Tool: ' + item.tool + ' (Ledger #' + item.seq + ')'));
+      card.appendChild(el('p', null, item.reason));
+      card.appendChild(el('strong', null, 'Arguments:'));
+      card.appendChild(el('pre', null, item.arguments));
+      card.appendChild(el('strong', null, 'Causal Lineage (why):'));
+      card.appendChild(el('pre', null, item.why));
+      const ok = el('button', 'btn-approve', 'Approve & Commit');
+      const no = el('button', 'btn-deny', 'Deny & Abort O(1)');
+      const id = Number(item.id);
+      ok.addEventListener('click', () => {{
+        if (confirm('Approve held call #' + id + ' (' + item.tool + ')? Review the arguments first.')) decide(id, true);
+      }});
+      no.addEventListener('click', () => decide(id, false));
+      card.appendChild(ok);
+      card.appendChild(no);
+      list.appendChild(card);
+    }}
   }}
-  list.innerHTML = data.pending.map(item => `
-    <div class="card">
-      <h3>Escrow #${{item.id}} — Tool: <code>${{item.tool}}</code> (Ledger #${{item.seq}})</h3>
-      <p>${{item.reason}}</p>
-      <strong>Arguments:</strong>
-      <pre>${{item.arguments}}</pre>
-      <strong>Causal Lineage (why):</strong>
-      <pre>${{item.why}}</pre>
-      <button class="btn-approve" onclick="decide(${{item.id}}, true)">Approve & Commit</button>
-      <button class="btn-deny" onclick="decide(${{item.id}}, false)">Deny & Abort O(1)</button>
-    </div>
-  `).join('');
-}}
-async function decide(id, approve) {{
-  await fetch(`/api/decide?token=${{TOKEN}}`, {{
-    method: 'POST',
-    headers: {{'Content-Type': 'application/json'}},
-    body: JSON.stringify({{id, approve}})
+  async function decide(id, approve) {{
+    await fetch('/api/decide', {{ method: 'POST', headers: H, body: JSON.stringify({{ id: id, approve: approve }}) }});
+    refresh();
+  }}
+  document.getElementById('reset-btn').addEventListener('click', async () => {{
+    if (!confirm('Declassify session taint? Only do this after reviewing the untrusted inputs.')) return;
+    await fetch('/api/reset', {{ method: 'POST', headers: H }});
+    refresh();
   }});
+  setInterval(refresh, 1000);
   refresh();
-}}
-async function resetSession() {{
-  await fetch(`/api/reset?token=${{TOKEN}}`, {{ method: 'POST' }});
-  refresh();
-}}
-setInterval(refresh, 1000);
-refresh();
+}})();
 </script>
 </body>
 </html>"#
@@ -547,4 +672,30 @@ pub fn send_cli_http_request(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(500);
     Ok((status, resp_body.to_string()))
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn test_dashboard_html_has_no_innerhtml_and_uses_csp_nonce() {
+        let html = render_dashboard_html("tok123", "nonce456");
+        assert!(!html.contains("innerHTML"), "Dashboard must never use innerHTML");
+        assert!(html.contains("textContent"), "Dashboard must render untrusted fields via textContent");
+        assert!(html.contains(r#"<script nonce="nonce456">"#));
+        assert!(html.contains("'X-Genos-Token': TOKEN"));
+    }
+
+    #[test]
+    fn test_loopback_and_constant_time_helpers() {
+        assert!(is_loopback_authority("127.0.0.1:7878"));
+        assert!(is_loopback_authority("localhost:8080"));
+        assert!(is_loopback_authority("[::1]:7878"));
+        assert!(!is_loopback_authority("evil.example:7878"));
+        assert!(!is_loopback_authority("127.0.0.1.evil.com"));
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secrex"));
+        assert!(!constant_time_eq(b"secret", b"short"));
+    }
 }

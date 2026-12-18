@@ -309,13 +309,39 @@ fn load_runtime_seed_from_env_or_entropy() -> [u8; 32] {
             }
         }
     }
+    eprintln!(
+        "[genos-sentinel] WARNING: GENOS_SENTINEL_SEED_HEX not set; deriving ephemeral XMSS seed from OS entropy."
+    );
+    // On Unix, read 32 bytes directly from OS CSPRNG (`/dev/urandom`).
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            let mut os_bytes = [0u8; 32];
+            if f.read_exact(&mut os_bytes).is_ok() {
+                return os_bytes;
+            }
+        }
+    }
+    // Cross-platform fallback: mix 4 independent `RandomState` instances (seeded by OS
+    // BCryptGenRandom / getrandom in Rust std) with high-res timestamp, PID, and stack ASLR.
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
-    let mut buf = [0u8; 20];
-    buf[0..16].copy_from_slice(&nanos.to_le_bytes());
-    buf[16..20].copy_from_slice(&pid.to_le_bytes());
+    let mut buf = Vec::with_capacity(64);
+    for round in 0u64..4 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(round);
+        h.write_u128(nanos);
+        h.write_u32(pid);
+        h.write_usize(&buf as *const _ as usize);
+        buf.extend_from_slice(&h.finish().to_le_bytes());
+    }
+    buf.extend_from_slice(&nanos.to_le_bytes());
+    buf.extend_from_slice(&pid.to_le_bytes());
     causal_core::hash::sha256(&buf)
 }
