@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v0.5.0",
+    [string]$Version = "v0.5.1",
     [string]$InstallDir = "$env:LOCALAPPDATA\GenOS\bin"
 )
 
