@@ -7,7 +7,7 @@ use std::env;
 use std::sync::{Arc, Mutex};
 
 use genos_sentinel::abi::{compute_safe_tx_hashes, SafeTxParams};
-use genos_sentinel::rpc_proxy::{bind_eth_rpc_proxy, serve_eth_rpc_proxy};
+use genos_sentinel::rpc_proxy::{bind_eth_rpc_proxy, serve_eth_rpc_proxy_with_signers};
 use genos_sentinel::sentinel::{run_all_redteam_scenarios, SignedAuditLedger};
 use genos_sentinel::txdecode::{
     audit_safe_tx_json, decode_transaction, parse_hex, ChainId, RiskLevel,
@@ -147,6 +147,7 @@ fn main() {
             let mut upstream = "127.0.0.1:8546".to_string();
             let mut ledger_path = std::path::PathBuf::from("genos-sentinel-audit.jsonl");
             let mut xmss_state_path = std::path::PathBuf::from("genos-sentinel-xmss.state");
+            let mut allowed_signers: Vec<[u8; 20]> = Vec::new();
             let mut i = 1;
             while i < args.len() {
                 match args[i].as_str() {
@@ -164,6 +165,20 @@ fn main() {
                     }
                     "--xmss-state" if i + 1 < args.len() => {
                         xmss_state_path = std::path::PathBuf::from(&args[i + 1]);
+                        i += 2;
+                    }
+                    "--allow-signer" if i + 1 < args.len() => {
+                        let bytes = parse_hex(&args[i + 1]).unwrap_or_else(|e| {
+                            eprintln!("[genos-sentinel] Invalid --allow-signer address: {}", e);
+                            std::process::exit(2);
+                        });
+                        if bytes.len() != 20 {
+                            eprintln!("[genos-sentinel] --allow-signer must be 20 bytes");
+                            std::process::exit(2);
+                        }
+                        let mut addr = [0u8; 20];
+                        addr.copy_from_slice(&bytes);
+                        allowed_signers.push(addr);
                         i += 2;
                     }
                     _ => i += 1,
@@ -195,9 +210,10 @@ fn main() {
                     println!("  Audit Ledger : {}", ledger_path.display());
                     println!("  XMSS State   : {}", xmss_state_path.display());
                     println!("  XMSS Root PK : 0x{}", root_hex);
+                    println!("  Signer Gate  : {} allowlisted secp256k1 signer(s)", allowed_signers.len());
                     println!("  Blocking     : EIP-7702 (0x04), Safe DELEGATECALL (op=1), Unlimited ERC-20 Approve");
                     println!("================================================================================");
-                    serve_eth_rpc_proxy(listener, upstream, ledger);
+                    serve_eth_rpc_proxy_with_signers(listener, upstream, allowed_signers, ledger);
                 }
                 Err(e) => {
                     eprintln!("[genos-sentinel] {}", e);

@@ -22,6 +22,7 @@ use crate::jsonrpc::{
 };
 use crate::poisoning::ToolSecurityAlert;
 use crate::policy::mask_to_names;
+use crate::proxy::HoldMode;
 use crate::session::{decide_with_args, Decision, TaintSource};
 
 /// Binds the Streamable HTTP MCP proxy listener on `listen_addr` (e.g. `127.0.0.1:8080`).
@@ -36,11 +37,27 @@ pub fn bind_mcp_http_proxy(listen_addr: &str) -> Result<(String, TcpListener), S
 }
 
 /// Runs the Streamable HTTP MCP proxy accept loop, forwarding safe requests to `upstream_addr` (`host:port`)
-/// at path `upstream_path` (e.g. `/mcp`).
+/// at path `upstream_path` (e.g. `/mcp`). Supports both `HoldMode::Reject` and `HoldMode::Escrow`.
 pub fn serve_mcp_http_proxy(
     listener: TcpListener,
     upstream_addr: String,
     upstream_path: String,
+    state: Arc<Mutex<GuardRuntimeState>>,
+) {
+    serve_mcp_http_proxy_with_mode(
+        listener,
+        upstream_addr,
+        upstream_path,
+        HoldMode::Reject,
+        state,
+    );
+}
+
+pub fn serve_mcp_http_proxy_with_mode(
+    listener: TcpListener,
+    upstream_addr: String,
+    upstream_path: String,
+    hold_mode: HoldMode,
     state: Arc<Mutex<GuardRuntimeState>>,
 ) {
     for stream_res in listener.incoming() {
@@ -49,7 +66,7 @@ pub fn serve_mcp_http_proxy(
             let up_path = upstream_path.clone();
             let st = Arc::clone(&state);
             thread::spawn(move || {
-                handle_http_mcp_connection(stream, &up_addr, &up_path, &st);
+                handle_http_mcp_connection(stream, &up_addr, &up_path, hold_mode, &st);
             });
         }
     }
@@ -59,6 +76,7 @@ fn handle_http_mcp_connection(
     mut client: TcpStream,
     upstream_addr: &str,
     upstream_path: &str,
+    hold_mode: HoldMode,
     state: &Arc<Mutex<GuardRuntimeState>>,
 ) {
     let _ = client.set_read_timeout(Some(Duration::from_secs(10)));
@@ -187,19 +205,59 @@ fn handle_http_mcp_connection(
                             )
                             .map(|e| e.seq)
                             .unwrap_or(0);
-                        drop(guard);
-                        let taint_names = mask_to_names(taint_mask).join("|");
-                        let msg = format!(
-                            "Held by GenOS Guard HTTP proxy (seq #{}, taint={}, integrity={}): {}",
-                            seq, taint_names, integrity, reason
-                        );
-                        let err = build_error_response(
-                            s.id_value.as_ref(),
-                            JSONRPC_ERR_HELD_BY_GENOS,
-                            &msg,
-                        );
-                        send_json_http(&mut client, 200, &err, session_header.as_deref());
-                        return;
+                        let timeout_secs = guard.policy.guard.approval_timeout_secs;
+                        if hold_mode == HoldMode::Escrow {
+                            let (branch_id, rx) = guard.stage_held_call(
+                                seq,
+                                tc.tool_name.clone(),
+                                tc.arguments_json.clone(),
+                                body,
+                                reason.clone(),
+                            );
+                            drop(guard);
+                            match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
+                                Ok(true) => {
+                                    if let Some(id_k) = s.id_key {
+                                        calls.push((id_k, tc.tool_name, seq));
+                                    }
+                                }
+                                Ok(false) => {
+                                    let err = build_error_response(
+                                        s.id_value.as_ref(),
+                                        JSONRPC_ERR_HELD_BY_GENOS,
+                                        &format!("Held in Escrow (#{}) and denied by operator: {}", branch_id, reason),
+                                    );
+                                    send_json_http(&mut client, 200, &err, session_header.as_deref());
+                                    return;
+                                }
+                                Err(_) => {
+                                    if let Ok(mut g) = state.lock() {
+                                        g.timeout_pending(branch_id);
+                                    }
+                                    let err = build_error_response(
+                                        s.id_value.as_ref(),
+                                        JSONRPC_ERR_HELD_BY_GENOS,
+                                        &format!("Held in Escrow (#{}) and timed out after {}s", branch_id, timeout_secs),
+                                    );
+                                    send_json_http(&mut client, 200, &err, session_header.as_deref());
+                                    return;
+                                }
+                            }
+                        } else {
+                            drop(guard);
+                            let taint_names = mask_to_names(taint_mask).join("|");
+                            let msg = format!(
+                                "Held by GenOS Guard HTTP proxy (seq #{}, taint={}, integrity={}): {}",
+                                seq, taint_names, integrity, reason
+                            );
+                            let err = build_error_response(
+                                s.id_value.as_ref(),
+                                JSONRPC_ERR_HELD_BY_GENOS,
+                                &msg,
+                            );
+                            send_json_http(&mut client, 200, &err, session_header.as_deref());
+                            return;
+                        }
                     }
                     Decision::Allow { .. } => {
                         let label = guard.session.label;
@@ -260,6 +318,12 @@ fn handle_http_mcp_connection(
             for item in resp_items {
                 if item.get("result").and_then(|r| r.get("tools")).is_some() {
                     let alerts = guard.tool_lock.inspect_tools_list_response(item);
+                    let lock_path = guard
+                        .policy
+                        .guard
+                        .ledger_path
+                        .with_file_name("genos-tools.lock");
+                    let _ = guard.tool_lock.save(&lock_path);
                     for alert in alerts {
                         let (tag, tool_name, detail) = match &alert {
                             ToolSecurityAlert::PoisonedDescription {

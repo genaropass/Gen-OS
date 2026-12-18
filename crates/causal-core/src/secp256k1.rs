@@ -223,6 +223,114 @@ pub enum Point {
     Affine { x: U256, y: U256 },
 }
 
+/// Jacobian projective point `(X, Y, Z)` representing affine `(X / Z^2, Y / Z^3)` with `Z = 0` as infinity.
+/// Eliminates modular inversions inside scalar multiplication (1 inversion total instead of ~384).
+#[derive(Clone, Copy, Debug)]
+struct JacobianPoint {
+    x: U256,
+    y: U256,
+    z: U256,
+}
+
+impl JacobianPoint {
+    const INFINITY: Self = Self {
+        x: U256::ZERO,
+        y: U256::ONE,
+        z: U256::ZERO,
+    };
+
+    fn from_affine(pt: Point) -> Self {
+        match pt {
+            Point::Infinity => Self::INFINITY,
+            Point::Affine { x, y } => Self {
+                x,
+                y,
+                z: U256::ONE,
+            },
+        }
+    }
+
+    fn double(self) -> Self {
+        let p = U256::SECP_P;
+        if self.z.is_zero() || self.y.is_zero() {
+            return Self::INFINITY;
+        }
+        // secp256k1 has a = 0:
+        let a = self.y.mul_mod(self.y, p);
+        let x_a = self.x.mul_mod(a, p);
+        let two_xa = x_a.add_mod(x_a, p);
+        let b = two_xa.add_mod(two_xa, p); // 4 * X * Y^2
+        let a2 = a.mul_mod(a, p);
+        let two_a2 = a2.add_mod(a2, p);
+        let four_a2 = two_a2.add_mod(two_a2, p);
+        let c = four_a2.add_mod(four_a2, p); // 8 * Y^4
+        let x2 = self.x.mul_mod(self.x, p);
+        let d = x2.add_mod(x2, p).add_mod(x2, p); // 3 * X^2
+
+        let x3 = d.mul_mod(d, p).sub_mod(b.add_mod(b, p), p);
+        let y3 = d.mul_mod(b.sub_mod(x3, p), p).sub_mod(c, p);
+        let yz = self.y.mul_mod(self.z, p);
+        let z3 = yz.add_mod(yz, p);
+        Self {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
+    fn add(self, rhs: Self) -> Self {
+        let p = U256::SECP_P;
+        if self.z.is_zero() {
+            return rhs;
+        }
+        if rhs.z.is_zero() {
+            return self;
+        }
+        let z1z1 = self.z.mul_mod(self.z, p);
+        let z2z2 = rhs.z.mul_mod(rhs.z, p);
+        let u1 = self.x.mul_mod(z2z2, p);
+        let u2 = rhs.x.mul_mod(z1z1, p);
+        let s1 = self.y.mul_mod(z2z2.mul_mod(rhs.z, p), p);
+        let s2 = rhs.y.mul_mod(z1z1.mul_mod(self.z, p), p);
+
+        if u1 == u2 {
+            if s1 == s2 {
+                return self.double();
+            } else {
+                return Self::INFINITY;
+            }
+        }
+        let h = u2.sub_mod(u1, p);
+        let r = s2.sub_mod(s1, p);
+        let h2 = h.mul_mod(h, p);
+        let h3 = h.mul_mod(h2, p);
+        let v = u1.mul_mod(h2, p);
+
+        let x3 = r.mul_mod(r, p).sub_mod(h3, p).sub_mod(v.add_mod(v, p), p);
+        let y3 = r.mul_mod(v.sub_mod(x3, p), p).sub_mod(s1.mul_mod(h3, p), p);
+        let z3 = h.mul_mod(self.z, p).mul_mod(rhs.z, p);
+        Self {
+            x: x3,
+            y: y3,
+            z: z3,
+        }
+    }
+
+    fn to_affine(self) -> Point {
+        if self.z.is_zero() {
+            return Point::Infinity;
+        }
+        let p = U256::SECP_P;
+        let z_inv = self.z.inv_mod(p);
+        let z_inv2 = z_inv.mul_mod(z_inv, p);
+        let z_inv3 = z_inv2.mul_mod(z_inv, p);
+        Point::Affine {
+            x: self.x.mul_mod(z_inv2, p),
+            y: self.y.mul_mod(z_inv3, p),
+        }
+    }
+}
+
 impl Point {
     pub const GENERATOR: Self = Point::Affine {
         x: U256::GX,
@@ -230,53 +338,18 @@ impl Point {
     };
 
     pub fn double(self) -> Self {
-        let p = U256::SECP_P;
-        let (x, y) = match self {
-            Point::Infinity => return Point::Infinity,
-            Point::Affine { x, y } => {
-                if y.is_zero() {
-                    return Point::Infinity;
-                }
-                (x, y)
-            }
-        };
-        // lambda = (3 * x^2) / (2 * y) mod p
-        let x2 = x.mul_mod(x, p);
-        let num = x2.add_mod(x2, p).add_mod(x2, p);
-        let den = y.add_mod(y, p);
-        let lambda = num.mul_mod(den.inv_mod(p), p);
-
-        let x3 = lambda.mul_mod(lambda, p).sub_mod(x.add_mod(x, p), p);
-        let y3 = lambda.mul_mod(x.sub_mod(x3, p), p).sub_mod(y, p);
-        Point::Affine { x: x3, y: y3 }
+        JacobianPoint::from_affine(self).double().to_affine()
     }
 
     pub fn add(self, rhs: Self) -> Self {
-        let p = U256::SECP_P;
-        match (self, rhs) {
-            (Point::Infinity, q) => q,
-            (q, Point::Infinity) => q,
-            (Point::Affine { x: x1, y: y1 }, Point::Affine { x: x2, y: y2 }) => {
-                if x1 == x2 {
-                    if y1 == y2 {
-                        return self.double();
-                    } else {
-                        return Point::Infinity;
-                    }
-                }
-                let num = y2.sub_mod(y1, p);
-                let den = x2.sub_mod(x1, p);
-                let lambda = num.mul_mod(den.inv_mod(p), p);
-                let x3 = lambda.mul_mod(lambda, p).sub_mod(x1, p).sub_mod(x2, p);
-                let y3 = lambda.mul_mod(x1.sub_mod(x3, p), p).sub_mod(y1, p);
-                Point::Affine { x: x3, y: y3 }
-            }
-        }
+        JacobianPoint::from_affine(self)
+            .add(JacobianPoint::from_affine(rhs))
+            .to_affine()
     }
 
     pub fn scalar_mul(self, scalar: U256) -> Self {
-        let mut acc = Point::Infinity;
-        let mut base = self;
+        let mut acc = JacobianPoint::INFINITY;
+        let mut base = JacobianPoint::from_affine(self);
         for limb in scalar.0 {
             for bit_idx in 0..64 {
                 if ((limb >> bit_idx) & 1) == 1 {
@@ -285,7 +358,7 @@ impl Point {
                 base = base.double();
             }
         }
-        acc
+        acc.to_affine()
     }
 
     pub fn to_uncompressed_64(self) -> Result<[u8; 64], Secp256k1Error> {

@@ -19,7 +19,9 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::sentinel::SignedAuditLedger;
-use crate::txdecode::{audit_safe_tx_json, decode_transaction, parse_hex, ChainId, RiskLevel};
+use crate::txdecode::{
+    audit_safe_tx_json, decode_transaction, parse_hex, recover_eth_tx_signer, ChainId, RiskLevel,
+};
 
 /// JSON-RPC error code returned when GenOS Sentinel blocks a dangerous transaction.
 pub const JSONRPC_ERR_SENTINEL_BLOCKED: i64 = -32001;
@@ -34,6 +36,16 @@ pub enum RpcInspectionVerdict {
 /// Pure inspection function for any Ethereum JSON-RPC 2.0 HTTP request body.
 /// Supports both single JSON-RPC objects `{...}` and batched arrays `[{...}, {...}]` (fail-closed).
 pub fn inspect_eth_jsonrpc_body(body: &str) -> RpcInspectionVerdict {
+    inspect_eth_jsonrpc_body_with_signers(body, &[])
+}
+
+/// Inspects an Ethereum JSON-RPC 2.0 request body and, when `allowed_signers` is non-empty,
+/// cryptographically recovers the `secp256k1` signer of `eth_sendRawTransaction` and blocks
+/// any transaction signed by an unauthorized wallet.
+pub fn inspect_eth_jsonrpc_body_with_signers(
+    body: &str,
+    allowed_signers: &[[u8; 20]],
+) -> RpcInspectionVerdict {
     let trimmed = body.trim();
     if trimmed.starts_with('[') {
         let elements = match split_top_level_json_array(trimmed) {
@@ -50,7 +62,9 @@ pub fn inspect_eth_jsonrpc_body(body: &str) -> RpcInspectionVerdict {
             }
         };
         for item in elements {
-            if let RpcInspectionVerdict::Block { reason } = inspect_single_eth_jsonrpc(&item) {
+            if let RpcInspectionVerdict::Block { reason } =
+                inspect_single_eth_jsonrpc(&item, allowed_signers)
+            {
                 return RpcInspectionVerdict::Block {
                     reason: format!("Batch item blocked: {}", reason),
                 };
@@ -59,7 +73,7 @@ pub fn inspect_eth_jsonrpc_body(body: &str) -> RpcInspectionVerdict {
         return RpcInspectionVerdict::AllowForward;
     }
 
-    inspect_single_eth_jsonrpc(trimmed)
+    inspect_single_eth_jsonrpc(trimmed, allowed_signers)
 }
 
 fn split_top_level_json_array(input: &str) -> Result<Vec<String>, String> {
@@ -116,7 +130,7 @@ fn split_top_level_json_array(input: &str) -> Result<Vec<String>, String> {
     Err("Unterminated JSON array".to_string())
 }
 
-fn inspect_single_eth_jsonrpc(body: &str) -> RpcInspectionVerdict {
+fn inspect_single_eth_jsonrpc(body: &str, allowed_signers: &[[u8; 20]]) -> RpcInspectionVerdict {
     let method = match extract_method(body) {
         Some(m) => m,
         None => return RpcInspectionVerdict::AllowForward,
@@ -140,6 +154,28 @@ fn inspect_single_eth_jsonrpc(body: &str) -> RpcInspectionVerdict {
                     };
                 }
             };
+            if !allowed_signers.is_empty() {
+                match recover_eth_tx_signer(&bytes) {
+                    Ok(signer) => {
+                        if !allowed_signers.contains(&signer) {
+                            return RpcInspectionVerdict::Block {
+                                reason: format!(
+                                    "Blocked by GenOS Sentinel: unauthorized secp256k1 signer {}",
+                                    causal_core::keccak::to_eip55_checksum(&signer)
+                                ),
+                            };
+                        }
+                    }
+                    Err(e) => {
+                        return RpcInspectionVerdict::Block {
+                            reason: format!(
+                                "Fail-closed: cannot recover secp256k1 signer ({})",
+                                e
+                            ),
+                        };
+                    }
+                }
+            }
             match decode_transaction(ChainId::Ethereum, &bytes, None) {
                 Ok(intent) if intent.risk == RiskLevel::Forbidden => RpcInspectionVerdict::Block {
                     reason: format!("Blocked by GenOS Sentinel: {}", intent.summary),
@@ -192,12 +228,24 @@ pub fn serve_eth_rpc_proxy(
     upstream_addr: String,
     ledger: Arc<Mutex<SignedAuditLedger>>,
 ) {
+    serve_eth_rpc_proxy_with_signers(listener, upstream_addr, Vec::new(), ledger);
+}
+
+/// Serves incoming connections on `listener` enforcing optional `allowed_signers` via `secp256k1` `ecrecover`.
+pub fn serve_eth_rpc_proxy_with_signers(
+    listener: TcpListener,
+    upstream_addr: String,
+    allowed_signers: Vec<[u8; 20]>,
+    ledger: Arc<Mutex<SignedAuditLedger>>,
+) {
+    let signers_arc = Arc::new(allowed_signers);
     for stream_res in listener.incoming() {
         if let Ok(stream) = stream_res {
             let upstream = upstream_addr.clone();
             let ledger_clone = Arc::clone(&ledger);
+            let signers_clone = Arc::clone(&signers_arc);
             thread::spawn(move || {
-                handle_rpc_connection(stream, &upstream, &ledger_clone);
+                handle_rpc_connection(stream, &upstream, &signers_clone, &ledger_clone);
             });
         }
     }
@@ -206,6 +254,7 @@ pub fn serve_eth_rpc_proxy(
 fn handle_rpc_connection(
     mut client: TcpStream,
     upstream_addr: &str,
+    allowed_signers: &[[u8; 20]],
     ledger: &Arc<Mutex<SignedAuditLedger>>,
 ) {
     let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
@@ -222,7 +271,7 @@ fn handle_rpc_connection(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    match inspect_eth_jsonrpc_body(body) {
+    match inspect_eth_jsonrpc_body_with_signers(body, allowed_signers) {
         RpcInspectionVerdict::Block { reason } => {
             if let Ok(mut lg) = ledger.lock() {
                 lg.append(now_secs, "eth-rpc-proxy", "RPC_BLOCK", &reason);

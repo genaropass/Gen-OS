@@ -522,6 +522,12 @@ fn process_single_server_response(
     {
         if let Ok(mut guard) = runtime_state.lock() {
             let alerts = guard.tool_lock.inspect_tools_list_response(parsed);
+            let lock_path = guard
+                .policy
+                .guard
+                .ledger_path
+                .with_file_name("genos-tools.lock");
+            let _ = guard.tool_lock.save(&lock_path);
             for alert in alerts {
                 let (tag, tool_name, detail) = match &alert {
                     ToolSecurityAlert::PoisonedDescription {

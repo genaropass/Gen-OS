@@ -16,9 +16,11 @@ use std::env;
 use std::path::PathBuf;
 use std::process;
 
-use genos_guard::escrow_http::{send_cli_http_request, GuardRuntimeState};
+use genos_guard::escrow_http::{
+    generate_session_token, send_cli_http_request, spawn_approval_http_server, GuardRuntimeState,
+};
 use genos_guard::eval_bench::run_agentdojo_eval;
-use genos_guard::http_proxy::{bind_mcp_http_proxy, serve_mcp_http_proxy};
+use genos_guard::http_proxy::{bind_mcp_http_proxy, serve_mcp_http_proxy_with_mode};
 use genos_guard::ledger::{explain_why_tree, read_all_entries};
 use genos_guard::policy::Policy;
 use genos_guard::proxy::{run_stdio_proxy, HoldMode, ProxyConfig};
@@ -303,6 +305,7 @@ fn cmd_http_proxy(args: &[String]) {
     let mut upstream = "127.0.0.1:8081".to_string();
     let mut upstream_path = "/mcp".to_string();
     let mut policy_path: Option<PathBuf> = None;
+    let mut hold_mode = HoldMode::Escrow;
 
     let mut i = 0;
     while i < args.len() {
@@ -323,6 +326,13 @@ fn cmd_http_proxy(args: &[String]) {
                 policy_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--hold-mode" if i + 1 < args.len() => {
+                hold_mode = match args[i + 1].as_str() {
+                    "reject" => HoldMode::Reject,
+                    _ => HoldMode::Escrow,
+                };
+                i += 2;
+            }
             _ => i += 1,
         }
     }
@@ -334,21 +344,35 @@ fn cmd_http_proxy(args: &[String]) {
         }),
         None => Policy::default(),
     };
+    let approval_port = policy.guard.approval_port;
     let state = std::sync::Arc::new(std::sync::Mutex::new(
         GuardRuntimeState::new(policy).unwrap_or_else(|e| {
             eprintln!("[genos-guard] State init error: {}", e);
             process::exit(1);
         }),
     ));
+    if hold_mode == HoldMode::Escrow {
+        let token = generate_session_token();
+        match spawn_approval_http_server(std::sync::Arc::clone(&state), approval_port, token.clone()) {
+            Ok(port) => eprintln!(
+                "[genos-guard] Escrow UI active at http://127.0.0.1:{}/?token={}",
+                port, token
+            ),
+            Err(e) => {
+                eprintln!("[genos-guard] Failed to bind Escrow UI: {}", e);
+                process::exit(1);
+            }
+        }
+    }
     let (bound, listener) = bind_mcp_http_proxy(&listen).unwrap_or_else(|e| {
         eprintln!("[genos-guard] {}", e);
         process::exit(1);
     });
     eprintln!(
-        "[genos-guard] Streamable HTTP MCP proxy listening on http://{} -> http://{}{}",
-        bound, upstream, upstream_path
+        "[genos-guard] Streamable HTTP MCP proxy listening on http://{} -> http://{}{} (mode={:?})",
+        bound, upstream, upstream_path, hold_mode
     );
-    serve_mcp_http_proxy(listener, upstream, upstream_path, state);
+    serve_mcp_http_proxy_with_mode(listener, upstream, upstream_path, hold_mode, state);
 }
 
 fn cmd_eval() {
