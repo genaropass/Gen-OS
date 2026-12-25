@@ -26,6 +26,8 @@ fn main() {
         "api-guard" => {
             let mut listen = "127.0.0.1:8080".to_string();
             let mut upstream = "127.0.0.1:9000".to_string();
+            let mut ledger_path = std::path::PathBuf::from("genos-api-guard-ledger.jsonl");
+            let mut xmss_state_path = std::path::PathBuf::from("genos-api-guard-xmss.state");
             let mut cfg = ApiGuardConfig::default();
             let mut custom_cidrs = Vec::new();
             let mut custom_denied = Vec::new();
@@ -39,6 +41,14 @@ fn main() {
                     }
                     "--upstream" if i + 1 < args.len() => {
                         upstream = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--ledger" if i + 1 < args.len() => {
+                        ledger_path = std::path::PathBuf::from(&args[i + 1]);
+                        i += 2;
+                    }
+                    "--xmss-state" if i + 1 < args.len() => {
+                        xmss_state_path = std::path::PathBuf::from(&args[i + 1]);
                         i += 2;
                     }
                     "--allow-cidr" if i + 1 < args.len() => {
@@ -85,10 +95,34 @@ fn main() {
                 }
             };
             let seed = load_runtime_seed_from_env_or_entropy();
-            let state = Arc::new(Mutex::new(ApiGuardState::new(cfg.clone(), seed)));
+            let guard_state = match ApiGuardState::new_persistent(
+                cfg.clone(),
+                seed,
+                ledger_path.clone(),
+                xmss_state_path.clone(),
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("[genos-sentinel] Failed to open persistent XMSS ledger: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            let root_hex: String = guard_state
+                .ledger
+                .external_public_key()
+                .root
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect();
+            let state = Arc::new(Mutex::new(guard_state));
             println!(
                 "[genos-sentinel] Zero-Trust API Guard listening on http://{} -> upstream http://{}",
                 bound, upstream
+            );
+            println!(
+                "[genos-sentinel] Persistent XMSS Ledger: '{}' (pin root: {})",
+                ledger_path.display(),
+                root_hex
             );
             println!(
                 "[genos-sentinel] Enforcing: {} CIDR(s), {} denied route(s), max {} reqs / {} bytes per {}s window",

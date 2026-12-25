@@ -21,8 +21,9 @@ use genos_guard::escrow_http::{
 };
 use genos_guard::eval_bench::run_agentdojo_eval;
 use genos_guard::http_proxy::{bind_mcp_http_proxy, serve_mcp_http_proxy_with_mode};
+use genos_guard::jsonrpc::escape_json_str;
 use genos_guard::ledger::{
-    explain_why_tree, pubkey_path_for, read_all_entries, verify_ledger_with_pubkey,
+    explain_why_tree, pubkey_path_for, read_all_entries, verify_ledger_with_optional_pin,
 };
 use genos_guard::policy::Policy;
 use genos_guard::proxy::{run_stdio_proxy, HoldMode, ProxyConfig};
@@ -222,10 +223,14 @@ fn cmd_why(args: &[String]) {
 
 fn cmd_verify(args: &[String]) {
     let mut ledger_path = PathBuf::from("genos-ledger.jsonl");
+    let mut pinned_root: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--ledger" && i + 1 < args.len() {
             ledger_path = PathBuf::from(&args[i + 1]);
+            i += 2;
+        } else if args[i] == "--pin" && i + 1 < args.len() {
+            pinned_root = Some(args[i + 1].clone());
             i += 2;
         } else {
             eprintln!("Unknown argument '{}'", args[i]);
@@ -234,13 +239,14 @@ fn cmd_verify(args: &[String]) {
     }
 
     let pub_path = pubkey_path_for(&ledger_path);
-    if pub_path.exists() {
-        match verify_ledger_with_pubkey(&ledger_path, &pub_path) {
+    if pub_path.exists() || pinned_root.is_some() {
+        match verify_ledger_with_optional_pin(&ledger_path, &pub_path, pinned_root.as_deref()) {
             Ok((total, signed)) => {
                 println!(
-                    "VERIFIED OK: {} causal entries ({} XMSS-SHA256-W16 signed) in '{}' (anchor: '{}')",
+                    "VERIFIED OK: {} causal entries ({} XMSS-SHA256-W16 signed{}) in '{}' (anchor: '{}')",
                     total,
                     signed,
+                    if pinned_root.is_some() { ", external --pin matched" } else { "" },
                     ledger_path.display(),
                     pub_path.display()
                 );
@@ -362,6 +368,9 @@ egress = true
         _ => "claude_desktop_config.json",
     };
 
+    let mut escaped_policy_path = String::new();
+    escape_json_str(&policy_out.display().to_string(), &mut escaped_policy_path);
+
     println!("\nAdd this wrapper to {}:\n", config_hint);
     println!(
         r#"{{
@@ -377,7 +386,7 @@ egress = true
     }}
   }}
 }}"#,
-        policy_out.display()
+        escaped_policy_path
     );
 }
 

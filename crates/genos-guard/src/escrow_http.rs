@@ -46,6 +46,9 @@ pub struct GuardRuntimeState {
     pub inflight_calls: BTreeMap<String, (String, u64)>,
 }
 
+/// Maximum concurrent isolated HTTP sessions kept in memory (prevents OOM via random `Mcp-Session-Id`).
+pub const MAX_HTTP_SESSIONS: usize = 1024;
+
 impl GuardRuntimeState {
     pub fn new(policy: Policy) -> Result<Self, String> {
         let ledger = LedgerWriter::open(&policy.guard.ledger_path)?;
@@ -66,12 +69,29 @@ impl GuardRuntimeState {
 
     /// Returns a mutable reference to the isolated `Session` for `session_id`
     /// (or the primary stdio session when `None` / `"default"`).
+    /// Caps total tracked sessions at `MAX_HTTP_SESSIONS` (evicting the oldest clean session,
+    /// or falling back to the primary session fail-closed if all slots are tainted).
     pub fn session_for_mut(&mut self, session_id: Option<&str>) -> &mut Session {
         match session_id {
-            Some(sid) if !sid.is_empty() && sid != "default" => self
-                .http_sessions
-                .entry(sid.to_string())
-                .or_insert_with(Session::new),
+            Some(sid) if !sid.is_empty() && sid != "default" => {
+                if !self.http_sessions.contains_key(sid)
+                    && self.http_sessions.len() >= MAX_HTTP_SESSIONS
+                {
+                    if let Some(evict_key) = self
+                        .http_sessions
+                        .iter()
+                        .find(|(_, s)| !s.is_tainted())
+                        .map(|(k, _)| k.clone())
+                    {
+                        self.http_sessions.remove(&evict_key);
+                    } else {
+                        return &mut self.session;
+                    }
+                }
+                self.http_sessions
+                    .entry(sid.to_string())
+                    .or_insert_with(Session::new)
+            }
             _ => &mut self.session,
         }
     }
@@ -646,7 +666,7 @@ fn render_dashboard_html(token: &str, nonce: &str) -> String {
     }}
     for (const item of data.pending) {{
       const card = el('div', 'card');
-      card.appendChild(el('h3', null, 'Escrow #' + item.id + ' — Tool: ' + item.tool + ' (Ledger #' + item.seq + ')'));
+      card.appendChild(el('h3', null, 'Escrow #' + item.id + ' [' + (item.session_id || 'default') + '] — Tool: ' + item.tool + ' (Ledger #' + item.seq + ')'));
       card.appendChild(el('p', null, item.reason));
       card.appendChild(el('strong', null, 'Arguments:'));
       card.appendChild(el('pre', null, item.arguments));

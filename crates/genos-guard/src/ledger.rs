@@ -388,7 +388,14 @@ impl LedgerWriter {
             xmss_epoch: start_epoch,
             xmss_signer,
         };
-        writer.append_pubkey_anchor(start_epoch, &writer.xmss_signer.public_key())?;
+        let pk = writer.xmss_signer.public_key();
+        writer.append_pubkey_anchor(start_epoch, &pk)?;
+        eprintln!(
+            "[genos-guard] XMSS Ledger epoch={} root={} (save externally to verify with `genos-guard verify --pin {}`)",
+            start_epoch,
+            bytes_to_hex(&pk.root),
+            bytes_to_hex(&pk.root)
+        );
         Ok(writer)
     }
 
@@ -474,10 +481,20 @@ impl LedgerWriter {
 }
 
 /// Loads pinned XMSS epoch public keys from `<ledger>.pub` and verifies BOTH the SHA-256 chain
-/// and every entry's XMSS post-quantum signature (defeats full-chain disk rewrites).
+/// and every entry's XMSS post-quantum signature. If `pinned_root_hex` is provided, also
+/// verifies that the external root matches the ledger's epoch-0 anchor (defeats attackers who
+/// can overwrite BOTH the ledger and `.pub` on disk).
 pub fn verify_ledger_with_pubkey(
     path: &Path,
     pubkey_path: &Path,
+) -> Result<(usize, usize), LedgerTamperError> {
+    verify_ledger_with_optional_pin(path, pubkey_path, None)
+}
+
+pub fn verify_ledger_with_optional_pin(
+    path: &Path,
+    pubkey_path: &Path,
+    pinned_root_hex: Option<&str>,
 ) -> Result<(usize, usize), LedgerTamperError> {
     let entries = read_all_entries(path)?;
     let pub_content = std::fs::read_to_string(pubkey_path).map_err(|e| LedgerTamperError {
@@ -514,6 +531,24 @@ pub fn verify_ledger_with_pubkey(
                         .or_insert(XmssPublicKey { root, height: h });
                 }
             }
+        }
+    }
+
+    if let Some(pin) = pinned_root_hex {
+        let pin_lc = pin.trim().to_ascii_lowercase();
+        let matched = epoch_keys
+            .values()
+            .any(|pk| bytes_to_hex(&pk.root) == pin_lc);
+        if !matched {
+            return Err(LedgerTamperError {
+                line_number: 0,
+                seq: None,
+                reason: format!(
+                    "External --pin root '{}' does not match any XMSS anchor in '{}' (possible ledger + .pub replacement)",
+                    pin_lc,
+                    pubkey_path.display()
+                ),
+            });
         }
     }
 
@@ -831,6 +866,16 @@ mod tests {
         let err = verify_ledger_with_pubkey(&path, &pub_path)
             .expect_err("XMSS must detect full-chain rewrite");
         assert!(err.reason.contains("XMSS"));
+
+        // 3. Even if an attacker replaces BOTH the ledger AND `.pub` with their own key,
+        // passing the externally saved `--pin <root>` catches the replacement!
+        let err_pin = verify_ledger_with_optional_pin(
+            &path,
+            &pub_path,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+        )
+        .expect_err("External --pin must catch mismatched XMSS root");
+        assert!(err_pin.reason.contains("--pin"));
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&pub_path);

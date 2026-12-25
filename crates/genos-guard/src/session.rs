@@ -426,6 +426,7 @@ pub fn decide_with_args(
         {
             if !fname.is_empty() {
                 effective_deny.push(fname.to_string());
+                effective_deny.push(format!("{}.pub", fname));
             }
         }
     }
@@ -899,6 +900,15 @@ mod tests {
                 &clean,
                 "write_file",
                 r#"{"path":"genos-ledger.jsonl","content":"tampered"}"#
+            ),
+            Decision::Hold { .. }
+        ));
+        assert!(matches!(
+            decide_with_args(
+                &policy,
+                &clean,
+                "write_file",
+                r#"{"path":"genos-ledger.jsonl.pub","content":"attacker_root"}"#
             ),
             Decision::Hold { .. }
         ));

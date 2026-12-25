@@ -64,6 +64,37 @@ impl ApiGuardState {
         }
     }
 
+    /// Creates an API Guard whose XMSS-signed audit ledger is persisted to disk (`log_path`)
+    /// with crash-safe leaf-index state (`xmss_state_path`). Requires a STABLE seed across restarts.
+    pub fn new_persistent(
+        config: ApiGuardConfig,
+        ledger_seed: [u8; 32],
+        log_path: std::path::PathBuf,
+        xmss_state_path: std::path::PathBuf,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            config,
+            frozen: false,
+            freeze_reason: None,
+            window_events: Vec::new(),
+            ledger: SignedAuditLedger::new_persistent(ledger_seed, log_path, xmss_state_path)?,
+        })
+    }
+
+    /// Total response bytes already counted inside the current sliding window.
+    pub fn window_bytes(&mut self, now_secs: u64) -> u64 {
+        self.prune_window(now_secs);
+        self.window_events.iter().map(|(_, b)| *b).sum()
+    }
+
+    /// Trips the global Circuit Breaker with an audited reason.
+    pub fn freeze(&mut self, peer_ip: [u8; 4], now_secs: u64, tag: &str, reason: String) {
+        let peer_str = format!("{}.{}.{}.{}", peer_ip[0], peer_ip[1], peer_ip[2], peer_ip[3]);
+        self.frozen = true;
+        self.freeze_reason = Some(reason.clone());
+        self.ledger.append(now_secs, &peer_str, tag, &reason);
+    }
+
     fn prune_window(&mut self, now_secs: u64) {
         let cutoff = now_secs.saturating_sub(self.config.window_secs);
         self.window_events.retain(|(ts, _)| *ts >= cutoff);
@@ -114,11 +145,26 @@ impl ApiGuardState {
             ));
         }
 
-        // 3. Sensitive path prefix check (case-insensitive)
-        let path_lc = path.to_ascii_lowercase();
+        // 3. Sensitive path check on the CANONICAL path (percent-decoded, dot-segments resolved,
+        // case-folded) so `/%61dmin`, `/api/../admin`, `//admin` or `/ADMIN` cannot bypass it.
+        let canonical = match canonicalize_request_path(path) {
+            Ok(c) => c,
+            Err(e) => {
+                self.ledger.append(
+                    now_secs,
+                    &peer_str,
+                    "API_PATH_MALFORMED",
+                    &format!("Rejected malformed target {} {}: {}", method, path, e),
+                );
+                return Err((400, format!("Bad Request: {}", e)));
+            }
+        };
         for denied in &self.config.denied_path_prefixes {
-            let d_lc = denied.to_ascii_lowercase();
-            if !d_lc.is_empty() && (path_lc == d_lc || path_lc.starts_with(&format!("{}/", d_lc)) || path_lc.starts_with(&format!("{}?", d_lc))) {
+            let d_lc = match canonicalize_request_path(denied) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            if d_lc != "/" && (canonical == d_lc || canonical.starts_with(&format!("{}/", d_lc))) {
                 self.ledger.append(
                     now_secs,
                     &peer_str,
@@ -187,6 +233,61 @@ impl ApiGuardState {
     }
 }
 
+/// Canonicalizes an HTTP request-target for policy matching:
+/// strips absolute-form `scheme://authority`, query and fragment; percent-decodes once
+/// (rejecting double-encoding, NUL and invalid escapes); unifies `\` -> `/`; resolves `.`/`..`;
+/// collapses `//`; and lowercases. Always returns a path starting with `/`.
+pub fn canonicalize_request_path(target: &str) -> Result<String, String> {
+    let mut t = target.trim();
+    if let Some(rest) = t.strip_prefix("http://").or_else(|| t.strip_prefix("https://")) {
+        t = match rest.find('/') {
+            Some(idx) => &rest[idx..],
+            None => "/",
+        };
+    }
+    let t = t.split(['?', '#']).next().unwrap_or("");
+
+    let bytes = t.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 3 > bytes.len() {
+                return Err("truncated percent-escape in path".to_string());
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "invalid percent-escape in path".to_string())?;
+            let v = u8::from_str_radix(hex, 16)
+                .map_err(|_| "invalid percent-escape in path".to_string())?;
+            decoded.push(v);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if decoded.contains(&0) {
+        return Err("NUL byte in path".to_string());
+    }
+    if decoded.contains(&b'%') {
+        return Err("double percent-encoding in path is not allowed".to_string());
+    }
+    let decoded = String::from_utf8(decoded).map_err(|_| "non-UTF-8 path".to_string())?;
+    let unified = decoded.replace('\\', "/").to_ascii_lowercase();
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in unified.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    Ok(format!("/{}", stack.join("/")))
+}
+
 /// Binds the general-purpose `genos-sentinel api-guard` listener.
 pub fn bind_api_guard(listen_addr: &str) -> Result<(String, TcpListener), String> {
     let listener = TcpListener::bind(listen_addr)
@@ -215,6 +316,9 @@ pub fn serve_api_guard(
     }
 }
 
+const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+const HARD_RESPONSE_CAP_BYTES: usize = 4 * 1024 * 1024;
+
 fn handle_api_connection(
     mut client: TcpStream,
     upstream_addr: &str,
@@ -231,34 +335,39 @@ fn handle_api_connection(
         }
     };
 
-    let raw_req = match read_http(&mut client) {
-        Ok(r) if !r.is_empty() => r,
-        _ => return,
+    // 0. Strict single-request parser (blocks pipelined request smuggling, duplicate CL, client TE)
+    let (method, target, sanitized_req) = match read_single_http_request(&mut client) {
+        Ok(parsed) => parsed,
+        Err((status, msg)) => {
+            send_api_error(&mut client, status, &msg);
+            return;
+        }
     };
 
-    let req_line = raw_req.lines().next().unwrap_or("");
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let target = parts.next().unwrap_or("/");
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    // 1. Pre-flight Zero-Trust check
-    {
+    // 1. Pre-flight Zero-Trust check + compute remaining byte budget for this sliding window
+    let remaining_budget: u64 = {
         let mut guard = match state.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
-        if let Err((status, msg)) = guard.evaluate_request(peer_ip, method, target, now_secs) {
+        if let Err((status, msg)) = guard.evaluate_request(peer_ip, &method, &target, now_secs) {
             drop(guard);
             send_api_error(&mut client, status, &msg);
             return;
         }
-    }
+        let used = guard.window_bytes(now_secs);
+        guard
+            .config
+            .max_response_bytes_per_window
+            .saturating_sub(used)
+    };
 
-    // 2. Forward to upstream production API
+    // 2. Forward ONLY the single sanitized request (with `Connection: close`) to upstream
     let mut up_stream = match TcpStream::connect(upstream_addr) {
         Ok(s) => s,
         Err(e) => {
@@ -268,32 +377,41 @@ fn handle_api_connection(
     };
     let _ = up_stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = up_stream.set_write_timeout(Some(Duration::from_secs(5)));
-    if up_stream.write_all(raw_req.as_bytes()).is_err() {
+    if up_stream.write_all(&sanitized_req).is_err() {
         send_api_error(&mut client, 502, "Failed forwarding to upstream API");
         return;
     }
     let _ = up_stream.flush();
 
-    let upstream_resp = match read_http(&mut up_stream) {
-        Ok(r) => r,
-        Err(e) => {
-            send_api_error(&mut client, 502, &format!("Upstream read error: {}", e));
-            return;
-        }
-    };
+    // 3. Read full upstream response until EOF (handles `Transfer-Encoding: chunked` & streaming).
+    // Fails closed with 423 Locked if response exceeds remaining byte budget or hard cap.
+    let (upstream_resp, body_bytes) =
+        match read_upstream_response(&mut up_stream, remaining_budget) {
+            Ok(v) => v,
+            Err(ResponseReadError::VolumeExceeded(bytes_seen)) => {
+                let reason = format!(
+                    "Streaming/chunked response exceeded volume cap ({} bytes seen > {} remaining) on {} {}",
+                    bytes_seen, remaining_budget, method, target
+                );
+                if let Ok(mut guard) = state.lock() {
+                    guard.freeze(peer_ip, now_secs, "API_VOLUME_FREEZE", reason.clone());
+                }
+                send_api_error(&mut client, 423, &format!("GenOS API Guard FROZEN: {}", reason));
+                return;
+            }
+            Err(ResponseReadError::Io(e)) => {
+                send_api_error(&mut client, 502, &format!("Upstream read error: {}", e));
+                return;
+            }
+        };
 
-    let body_bytes = upstream_resp
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.len() as u64)
-        .unwrap_or(upstream_resp.len() as u64);
-
-    // 3. Post-flight bulk exfiltration volume check
+    // 4. Record response volume in sliding window
     let volume_res = {
         let mut guard = match state.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
-        guard.record_response_volume(peer_ip, method, target, body_bytes, now_secs)
+        guard.record_response_volume(peer_ip, &method, &target, body_bytes, now_secs)
     };
 
     if let Err(reason) = volume_res {
@@ -301,13 +419,15 @@ fn handle_api_connection(
         return;
     }
 
-    let _ = client.write_all(upstream_resp.as_bytes());
+    let _ = client.write_all(&upstream_resp);
     let _ = client.flush();
 }
 
 fn send_api_error(stream: &mut TcpStream, status: u16, msg: &str) {
     let reason = match status {
+        400 => "Bad Request",
         403 => "Forbidden",
+        413 => "Payload Too Large",
         423 => "Locked",
         _ => "Bad Gateway",
     };
@@ -324,11 +444,130 @@ fn send_api_error(stream: &mut TcpStream, status: u16, msg: &str) {
     let _ = stream.flush();
 }
 
-fn read_http(stream: &mut TcpStream) -> Result<String, String> {
+/// Strictly parses a SINGLE HTTP/1.1 request, preventing request smuggling & pipelining:
+/// - Rejects `Transfer-Encoding` on client requests and duplicate `Content-Length` headers.
+/// - Rejects any extra/pipelined bytes trailing after `header_end + content_length`.
+/// - Rewrites `Connection` header to `Connection: close` before forwarding to upstream.
+fn read_single_http_request(
+    stream: &mut TcpStream,
+) -> Result<(String, String, Vec<u8>), (u16, String)> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
-    let mut header_end = None;
-    let mut content_length = 0usize;
+    let mut header_end: Option<usize> = None;
+    let mut content_length: usize = 0;
+
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.len() > MAX_REQUEST_BYTES {
+                    return Err((413, "Request exceeds 1 MiB limit".to_string()));
+                }
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        let hdr_text = std::str::from_utf8(&buf[..pos])
+                            .map_err(|_| (400, "Non-UTF-8 HTTP headers".to_string()))?;
+                        let mut seen_cl = false;
+                        for line in hdr_text.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                let kl = k.trim().to_ascii_lowercase();
+                                if kl == "transfer-encoding" {
+                                    return Err((
+                                        400,
+                                        "Transfer-Encoding on client requests rejected (anti-smuggling)"
+                                            .to_string(),
+                                    ));
+                                }
+                                if kl == "content-length" {
+                                    if seen_cl {
+                                        return Err((
+                                            400,
+                                            "Duplicate Content-Length rejected (anti-smuggling)"
+                                                .to_string(),
+                                        ));
+                                    }
+                                    seen_cl = true;
+                                    content_length = v.trim().parse::<usize>().map_err(|_| {
+                                        (400, "Invalid Content-Length header".to_string())
+                                    })?;
+                                }
+                            }
+                        }
+                        header_end = Some(end);
+                    }
+                }
+                if let Some(end) = header_end {
+                    let expected_total = end.saturating_add(content_length);
+                    if buf.len() > expected_total {
+                        return Err((
+                            400,
+                            "Pipelined/smuggled trailing request bytes rejected".to_string(),
+                        ));
+                    }
+                    if buf.len() == expected_total {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let end = header_end.ok_or_else(|| (400, "Incomplete HTTP request".to_string()))?;
+    let expected_total = end.saturating_add(content_length);
+    if buf.len() != expected_total {
+        return Err((400, "Truncated or mismatched HTTP request body".to_string()));
+    }
+
+    let hdr_text = std::str::from_utf8(&buf[..end - 4])
+        .map_err(|_| (400, "Non-UTF-8 HTTP headers".to_string()))?;
+    let mut lines = hdr_text.lines();
+    let req_line = lines
+        .next()
+        .ok_or_else(|| (400, "Missing HTTP request line".to_string()))?;
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 3 {
+        return Err((400, "Malformed HTTP request line".to_string()));
+    }
+    let method = parts[0].to_string();
+    let target = parts[1].to_string();
+
+    // Rebuild headers forcing `Connection: close` so upstream closes after this single response
+    let mut sanitized = Vec::with_capacity(buf.len() + 32);
+    sanitized.extend_from_slice(req_line.as_bytes());
+    sanitized.extend_from_slice(b"\r\n");
+    for line in lines {
+        if let Some((k, _)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("connection") {
+                continue;
+            }
+        }
+        sanitized.extend_from_slice(line.as_bytes());
+        sanitized.extend_from_slice(b"\r\n");
+    }
+    sanitized.extend_from_slice(b"Connection: close\r\n\r\n");
+    sanitized.extend_from_slice(&buf[end..expected_total]);
+
+    Ok((method, target, sanitized))
+}
+
+enum ResponseReadError {
+    VolumeExceeded(u64),
+    Io(String),
+}
+
+/// Reads the full upstream HTTP response until EOF (handles `Transfer-Encoding: chunked`
+/// and streaming responses accurately) while enforcing `remaining_budget` and `HARD_RESPONSE_CAP_BYTES`.
+fn read_upstream_response(
+    stream: &mut TcpStream,
+    remaining_budget: u64,
+) -> Result<(Vec<u8>, u64), ResponseReadError> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+
     loop {
         match stream.read(&mut tmp) {
             Ok(0) => break,
@@ -337,29 +576,28 @@ fn read_http(stream: &mut TcpStream) -> Result<String, String> {
                 if header_end.is_none() {
                     if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         header_end = Some(pos + 4);
-                        let hdrs = String::from_utf8_lossy(&buf[..pos]);
-                        for line in hdrs.lines() {
-                            if let Some((k, v)) = line.split_once(':') {
-                                if k.trim().eq_ignore_ascii_case("content-length") {
-                                    content_length = v.trim().parse::<usize>().unwrap_or(0);
-                                }
-                            }
-                        }
                     }
                 }
-                if let Some(end) = header_end {
-                    if buf.len() >= end + content_length {
-                        break;
-                    }
-                }
-                if buf.len() > 4 * 1024 * 1024 {
-                    break;
+                let body_seen = header_end
+                    .map(|end| buf.len().saturating_sub(end) as u64)
+                    .unwrap_or(0);
+                if body_seen > remaining_budget || buf.len() > HARD_RESPONSE_CAP_BYTES {
+                    return Err(ResponseReadError::VolumeExceeded(body_seen));
                 }
             }
-            Err(_) => break,
+            Err(e) => {
+                if buf.is_empty() {
+                    return Err(ResponseReadError::Io(e.to_string()));
+                }
+                break;
+            }
         }
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+
+    let body_bytes = header_end
+        .map(|end| buf.len().saturating_sub(end) as u64)
+        .unwrap_or(buf.len() as u64);
+    Ok((buf, body_bytes))
 }
 
 #[cfg(test)]
@@ -385,13 +623,17 @@ mod tests {
                 .0,
             403
         );
-        // Allowed CIDR + sensitive `/export` -> 403
-        assert_eq!(
-            st.evaluate_request([10, 1, 2, 3], "GET", "/export?all=true", 101)
-                .unwrap_err()
-                .0,
-            403
-        );
+        // Allowed CIDR + encoded/traversal bypasses of `/admin` and `/export` -> 403
+        for bypass in ["/%61dmin", "/api/../admin", "//admin", "/ADMIN/users", "/export?all=true"] {
+            assert_eq!(
+                st.evaluate_request([10, 1, 2, 3], "GET", bypass, 101)
+                    .unwrap_err()
+                    .0,
+                403,
+                "Expected 403 for bypass path '{}'",
+                bypass
+            );
+        }
         // Normal request -> OK
         assert!(st.evaluate_request([10, 1, 2, 3], "GET", "/users/1", 102).is_ok());
         assert!(st
@@ -423,7 +665,8 @@ mod tests {
         thread::spawn(move || {
             for s in up_listener.incoming().take(2).flatten() {
                 let mut stream = s;
-                let _ = read_http(&mut stream);
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
                 let body = r#"{"user":"alice","plan":"pro"}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -470,5 +713,64 @@ mod tests {
         assert!(r1.contains("200 OK") && r1.contains("alice"));
         // 3. Second `/users/2` exceeds 40B volume cap -> 423 Locked (Circuit Breaker FROZEN)
         assert!(http_get("/users/2").contains("423 Locked"));
+    }
+
+    #[test]
+    fn test_api_guard_blocks_pipelined_request_smuggling_and_chunked_overflow() {
+        // Upstream that replies with `Transfer-Encoding: chunked` > 30 bytes
+        let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = up_listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = up_listener.accept() {
+                let mut tmp = [0u8; 1024];
+                let _ = stream.read(&mut tmp);
+                let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                    14\r\n01234567890123456789\r\n\
+                    14\r\nabcdefghijklmnopqrst\r\n\
+                    0\r\n\r\n";
+                let _ = stream.write_all(chunked.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = ApiGuardConfig {
+            allowed_cidrs: vec![Ipv4Cidr::new([127, 0, 0, 0], 8)],
+            denied_path_prefixes: vec!["/admin".to_string()],
+            max_requests_per_window: 10,
+            max_response_bytes_per_window: 30,
+            window_secs: 60,
+        };
+        let state = Arc::new(Mutex::new(ApiGuardState::new(
+            cfg,
+            *b"GENOS_API_GUARD_SMUG_SEED_2026_3",
+        )));
+        let (proxy_addr, listener) = bind_api_guard("127.0.0.1:0").unwrap();
+        let st_bg = Arc::clone(&state);
+        thread::spawn(move || serve_api_guard(listener, up_addr, st_bg));
+
+        // 1. Pipelined smuggling attack (`GET /users/1` + `DELETE /admin` in one write) -> 400 Bad Request
+        let mut s1 = TcpStream::connect(&proxy_addr).unwrap();
+        let smuggled = format!(
+            "GET /users/1 HTTP/1.1\r\nHost: {}\r\n\r\nDELETE /admin HTTP/1.1\r\nHost: {}\r\n\r\n",
+            proxy_addr, proxy_addr
+        );
+        s1.write_all(smuggled.as_bytes()).unwrap();
+        s1.flush().unwrap();
+        let mut out1 = String::new();
+        s1.read_to_string(&mut out1).unwrap();
+        assert!(out1.contains("400 Bad Request"), "Got: {}", out1);
+
+        // 2. Chunked streaming response exceeding 30B cap -> 423 Locked + Circuit Breaker FROZEN
+        let mut s2 = TcpStream::connect(&proxy_addr).unwrap();
+        let req2 = format!(
+            "GET /stream HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            proxy_addr
+        );
+        s2.write_all(req2.as_bytes()).unwrap();
+        s2.flush().unwrap();
+        let mut out2 = String::new();
+        s2.read_to_string(&mut out2).unwrap();
+        assert!(out2.contains("423 Locked"), "Got: {}", out2);
+        assert!(state.lock().unwrap().frozen);
     }
 }

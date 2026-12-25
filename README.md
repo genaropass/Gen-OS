@@ -5,7 +5,7 @@
 [![CI](https://github.com/genaropass/Gen-OS/actions/workflows/ci.yml/badge.svg)](https://github.com/genaropass/Gen-OS/actions/workflows/ci.yml)
 [![Rust 1.99.0 Stable](https://img.shields.io/badge/Rust-1.99.0_Stable-orange?logo=rust)](https://www.rust-lang.org/)
 [![Zero External Dependencies](https://img.shields.io/badge/Dependencies-0_crates.io-brightgreen)](#architecture-one-no_std-core-three-execution-engines)
-[![Tests](https://img.shields.io/badge/Tests-122%2F122_Passing-success)](docs/EVIDENCIA.md)
+[![Tests](https://img.shields.io/badge/Tests-123%2F123_Passing-success)](docs/EVIDENCIA.md)
 [![PQC](https://img.shields.io/badge/PQC-XMSS_%2B_WOTS-blueviolet)](#architecture-one-no_std-core-three-execution-engines)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -35,7 +35,7 @@ Instead of probabilistic "AI guardrails" or trusting frontend UIs, **GenOS** enf
 | File Permissions | **Generational Capabilities (`CapId(slot, gen)`)** | Confused deputy & privilege escalation ($O(1)$ revocation) |
 | Taint Analysis | **DIFC Lattice (`TaintMask::WEB_UNTRUSTED`, Biba Integrity)** | Indirect prompt injection & untrusted DevOps pivots |
 | Database Transaction | **Multiverse Escrow (`EscrowManager`) & M-of-N Quorum** | Irreversible execution before human/hardware verification |
-| Syslog | **XMSS-Signed & SHA-256 Hash-Chained Causal Ledger (`genos-guard` & `genos-sentinel`)** | History rewriting & forensic blind spots |
+| Syslog | **XMSS-Signed & SHA-256 Hash-Chained Ledger (`verify --pin <root>`)** | Silent tampering & unpinned history rewrites |
 
 ---
 
