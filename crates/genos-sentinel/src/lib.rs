@@ -4,6 +4,7 @@
 
 pub mod a2a;
 pub mod abi;
+pub mod api_guard;
 pub mod policy;
 pub mod quorum;
 pub mod rpc_proxy;

@@ -23,6 +23,7 @@ use crate::session::Session;
 pub struct PendingEscrowItem {
     pub branch_id: u32,
     pub ledger_seq: u64,
+    pub session_id: String,
     pub tool_name: String,
     pub arguments_json: String,
     pub reason: String,
@@ -33,7 +34,10 @@ pub struct PendingEscrowItem {
 /// Shared state protected by a Mutex across the MCP relay threads and the HTTP server.
 pub struct GuardRuntimeState {
     pub policy: Policy,
+    /// Primary session (used by stdio proxy and requests without `Mcp-Session-Id`).
     pub session: Session,
+    /// Isolated per-`Mcp-Session-Id` sessions for concurrent Streamable HTTP clients.
+    pub http_sessions: BTreeMap<String, Session>,
     pub escrow: EscrowManager,
     pub ledger: LedgerWriter,
     pub tool_lock: ToolManifestLock,
@@ -50,6 +54,7 @@ impl GuardRuntimeState {
         Ok(Self {
             policy,
             session: Session::new(),
+            http_sessions: BTreeMap::new(),
             escrow: EscrowManager::new(),
             ledger,
             tool_lock,
@@ -59,9 +64,41 @@ impl GuardRuntimeState {
         })
     }
 
+    /// Returns a mutable reference to the isolated `Session` for `session_id`
+    /// (or the primary stdio session when `None` / `"default"`).
+    pub fn session_for_mut(&mut self, session_id: Option<&str>) -> &mut Session {
+        match session_id {
+            Some(sid) if !sid.is_empty() && sid != "default" => self
+                .http_sessions
+                .entry(sid.to_string())
+                .or_insert_with(Session::new),
+            _ => &mut self.session,
+        }
+    }
+
     /// Stages a held tool call in `EscrowManager` and returns `(branch_id, Receiver<bool>)`.
     pub fn stage_held_call(
         &mut self,
+        ledger_seq: u64,
+        tool_name: String,
+        arguments_json: String,
+        raw_request_line: &str,
+        reason: String,
+    ) -> (u32, Receiver<bool>) {
+        self.stage_held_call_for_session(
+            "default".to_string(),
+            ledger_seq,
+            tool_name,
+            arguments_json,
+            raw_request_line,
+            reason,
+        )
+    }
+
+    /// Stages a held tool call tagged with a specific `Mcp-Session-Id`.
+    pub fn stage_held_call_for_session(
+        &mut self,
+        session_id: String,
         ledger_seq: u64,
         tool_name: String,
         arguments_json: String,
@@ -86,6 +123,7 @@ impl GuardRuntimeState {
             PendingEscrowItem {
                 branch_id,
                 ledger_seq,
+                session_id,
                 tool_name,
                 arguments_json,
                 reason,
@@ -143,19 +181,24 @@ impl GuardRuntimeState {
         }
     }
 
-    /// Resets (declassifies) the session back to `TRUSTED_KERNEL`.
+    /// Resets (declassifies) the primary session and all isolated HTTP sessions back to `TRUSTED_KERNEL`.
     pub fn reset_session(&mut self, actor: &str) -> Result<(), String> {
-        let causes = self.session.cause_seqs();
+        let mut causes = self.session.cause_seqs();
         self.session
             .reset()
             .map_err(|e| format!("Failed capability verification for DECLASSIFY: {:?}", e))?;
+        for sess in self.http_sessions.values_mut() {
+            causes.extend(sess.cause_seqs());
+            sess.reset()
+                .map_err(|e| format!("Failed capability verification for DECLASSIFY: {:?}", e))?;
+        }
         let _ = self.ledger.append(
             "reset",
             "session",
             "DECLASSIFIED",
             self.session.label,
             causes,
-            &format!("Session reset to CLEAN by {}", actor),
+            &format!("Session(s) reset to CLEAN by {}", actor),
         );
         Ok(())
     }
@@ -322,6 +365,10 @@ fn handle_http_connection(
                     let mut obj = BTreeMap::new();
                     obj.insert("id".to_string(), JsonValue::Int(item.branch_id as i64));
                     obj.insert("seq".to_string(), JsonValue::Int(item.ledger_seq as i64));
+                    obj.insert(
+                        "session_id".to_string(),
+                        JsonValue::Str(item.session_id.clone()),
+                    );
                     obj.insert("tool".to_string(), JsonValue::Str(item.tool_name.clone()));
                     obj.insert(
                         "arguments".to_string(),

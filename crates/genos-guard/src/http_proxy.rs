@@ -129,15 +129,15 @@ fn handle_http_mcp_connection(
             };
             let mut held_errors = Vec::new();
             let mut calls = Vec::new();
+            let policy_clone = guard.policy.clone();
             for item in items {
                 let s = inspect_rpc(item);
                 if let Some(tc) = s.tool_call {
-                    match decide_with_args(
-                        &guard.policy,
-                        &guard.session,
-                        &tc.tool_name,
-                        &tc.arguments_json,
-                    ) {
+                    let dec = {
+                        let sess = guard.session_for_mut(session_header.as_deref());
+                        decide_with_args(&policy_clone, sess, &tc.tool_name, &tc.arguments_json)
+                    };
+                    match dec {
                         Decision::Hold { reason, .. } => {
                             held_errors.push(build_error_response(
                                 s.id_value.as_ref(),
@@ -146,8 +146,10 @@ fn handle_http_mcp_connection(
                             ));
                         }
                         Decision::Allow { .. } => {
-                            let label = guard.session.label;
-                            let causes = guard.session.cause_seqs();
+                            let (label, causes) = {
+                                let sess = guard.session_for_mut(session_header.as_deref());
+                                (sess.label, sess.cause_seqs())
+                            };
                             let seq = guard
                                 .ledger
                                 .append(
@@ -176,8 +178,10 @@ fn handle_http_mcp_connection(
                 }
             }
             if !held_errors.is_empty() {
-                let label = guard.session.label;
-                let causes = guard.session.cause_seqs();
+                let (label, causes) = {
+                    let sess = guard.session_for_mut(session_header.as_deref());
+                    (sess.label, sess.cause_seqs())
+                };
                 let _ = guard.ledger.append(
                     "http_batch",
                     "jsonrpc_batch",
@@ -201,19 +205,19 @@ fn handle_http_mcp_connection(
             };
             let mut calls = Vec::new();
             if let Some(tc) = s.tool_call {
-                match decide_with_args(
-                    &guard.policy,
-                    &guard.session,
-                    &tc.tool_name,
-                    &tc.arguments_json,
-                ) {
+                let policy_clone = guard.policy.clone();
+                let dec = {
+                    let sess = guard.session_for_mut(session_header.as_deref());
+                    decide_with_args(&policy_clone, sess, &tc.tool_name, &tc.arguments_json)
+                };
+                match dec {
                     Decision::Hold {
                         reason,
                         taint_mask,
                         integrity,
                         causes,
                     } => {
-                        let label = guard.session.label;
+                        let label = guard.session_for_mut(session_header.as_deref()).label;
                         let seq = guard
                             .ledger
                             .append(
@@ -228,7 +232,11 @@ fn handle_http_mcp_connection(
                             .unwrap_or(0);
                         let timeout_secs = guard.policy.guard.approval_timeout_secs;
                         if hold_mode == HoldMode::Escrow {
-                            let (branch_id, rx) = guard.stage_held_call(
+                            let sid = session_header
+                                .clone()
+                                .unwrap_or_else(|| "default".to_string());
+                            let (branch_id, rx) = guard.stage_held_call_for_session(
+                                sid,
                                 seq,
                                 tc.tool_name.clone(),
                                 tc.arguments_json.clone(),
@@ -281,8 +289,10 @@ fn handle_http_mcp_connection(
                         }
                     }
                     Decision::Allow { .. } => {
-                        let label = guard.session.label;
-                        let causes = guard.session.cause_seqs();
+                        let (label, causes) = {
+                            let sess = guard.session_for_mut(session_header.as_deref());
+                            (sess.label, sess.cause_seqs())
+                        };
                         let seq = guard
                             .ledger
                             .append(
@@ -362,17 +372,20 @@ fn handle_http_mcp_connection(
                                 ),
                             };
                             let seq = guard.ledger.next_seq();
-                            guard.session.label = guard.session.label.combine(&SecurityLabel::new(
-                                SecurityLabel::UNTRUSTED_EXTERNAL.confidentiality,
-                                0,
-                                TaintMask::ADVERSARIAL_INJECTION,
-                            ));
-                            guard.session.taint_sources.push(TaintSource {
-                                seq,
-                                tool_name: tool_name.clone(),
-                                taint_mask: TaintMask::ADVERSARIAL_INJECTION,
-                            });
-                            let label = guard.session.label;
+                            let label = {
+                                let sess = guard.session_for_mut(session_header.as_deref());
+                                sess.label = sess.label.combine(&SecurityLabel::new(
+                                    SecurityLabel::UNTRUSTED_EXTERNAL.confidentiality,
+                                    0,
+                                    TaintMask::ADVERSARIAL_INJECTION,
+                                ));
+                                sess.taint_sources.push(TaintSource {
+                                    seq,
+                                    tool_name: tool_name.clone(),
+                                    taint_mask: TaintMask::ADVERSARIAL_INJECTION,
+                                });
+                                sess.label
+                            };
                             let _ = guard.ledger.append(
                                 "http_tools_list",
                                 &tool_name,
@@ -392,14 +405,17 @@ fn handle_http_mcp_connection(
                             let policy_clone = guard.policy.clone();
                             let result_seq = guard.ledger.next_seq();
                             if let Some(uri) = tracked.strip_prefix("__resource__:") {
-                                let tainted = guard.session.on_resource_or_prompt_result(
-                                    &policy_clone,
-                                    "resources/read",
-                                    uri,
-                                    result_seq,
-                                );
+                                let (tainted, label) = {
+                                    let sess = guard.session_for_mut(session_header.as_deref());
+                                    let t = sess.on_resource_or_prompt_result(
+                                        &policy_clone,
+                                        "resources/read",
+                                        uri,
+                                        result_seq,
+                                    );
+                                    (t, sess.label)
+                                };
                                 let tag = if tainted { "TAINT:WEB_UNTRUSTED" } else { "CLEAN" };
-                                let label = guard.session.label;
                                 let _ = guard.ledger.append(
                                     "http_resource_result",
                                     uri,
@@ -409,14 +425,17 @@ fn handle_http_mcp_connection(
                                     resp_body,
                                 );
                             } else if let Some(pname) = tracked.strip_prefix("__prompt__:") {
-                                let tainted = guard.session.on_resource_or_prompt_result(
-                                    &policy_clone,
-                                    "prompts/get",
-                                    pname,
-                                    result_seq,
-                                );
+                                let (tainted, label) = {
+                                    let sess = guard.session_for_mut(session_header.as_deref());
+                                    let t = sess.on_resource_or_prompt_result(
+                                        &policy_clone,
+                                        "prompts/get",
+                                        pname,
+                                        result_seq,
+                                    );
+                                    (t, sess.label)
+                                };
                                 let tag = if tainted { "TAINT:WEB_UNTRUSTED" } else { "CLEAN" };
-                                let label = guard.session.label;
                                 let _ = guard.ledger.append(
                                     "http_prompt_result",
                                     pname,
@@ -427,17 +446,20 @@ fn handle_http_mcp_connection(
                                 );
                             } else {
                                 let rule = policy_clone.rule_for(tracked);
-                                let tainted = guard.session.on_tool_result(
-                                    &policy_clone,
-                                    tracked,
-                                    result_seq,
-                                );
+                                let (tainted, label) = {
+                                    let sess = guard.session_for_mut(session_header.as_deref());
+                                    let t = sess.on_tool_result(
+                                        &policy_clone,
+                                        tracked,
+                                        result_seq,
+                                    );
+                                    (t, sess.label)
+                                };
                                 let tag = if tainted {
                                     format!("TAINT:{}", mask_to_names(rule.taint_mask).join("|"))
                                 } else {
                                     "CLEAN".to_string()
                                 };
-                                let label = guard.session.label;
                                 let _ = guard.ledger.append(
                                     "http_result",
                                     tracked,
@@ -458,24 +480,27 @@ fn handle_http_mcp_connection(
             let policy_clone = guard.policy.clone();
             for (_, tracked, call_seq) in &tracked_calls {
                 let result_seq = guard.ledger.next_seq();
-                if let Some(uri) = tracked.strip_prefix("__resource__:") {
-                    guard.session.on_resource_or_prompt_result(
-                        &policy_clone,
-                        "resources/read",
-                        uri,
-                        result_seq,
-                    );
-                } else if let Some(pname) = tracked.strip_prefix("__prompt__:") {
-                    guard.session.on_resource_or_prompt_result(
-                        &policy_clone,
-                        "prompts/get",
-                        pname,
-                        result_seq,
-                    );
-                } else {
-                    guard.session.on_tool_result(&policy_clone, tracked, result_seq);
-                }
-                let label = guard.session.label;
+                let label = {
+                    let sess = guard.session_for_mut(session_header.as_deref());
+                    if let Some(uri) = tracked.strip_prefix("__resource__:") {
+                        sess.on_resource_or_prompt_result(
+                            &policy_clone,
+                            "resources/read",
+                            uri,
+                            result_seq,
+                        );
+                    } else if let Some(pname) = tracked.strip_prefix("__prompt__:") {
+                        sess.on_resource_or_prompt_result(
+                            &policy_clone,
+                            "prompts/get",
+                            pname,
+                            result_seq,
+                        );
+                    } else {
+                        sess.on_tool_result(&policy_clone, tracked, result_seq);
+                    }
+                    sess.label
+                };
                 let _ = guard.ledger.append(
                     "http_opaque_result",
                     tracked,
@@ -732,6 +757,84 @@ mod tests {
         assert!(r2.contains("-32001"));
         assert!(r2.contains("WEB_UNTRUSTED"));
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_file(&ledger_path);
+    }
+
+    #[test]
+    fn test_http_proxy_isolates_taint_per_mcp_session_id() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = up_listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            for stream_res in up_listener.incoming().take(2) {
+                if let Ok(mut s) = stream_res {
+                    let raw = read_http_message(&mut s).unwrap();
+                    let (hdrs, body) = split_http(&raw);
+                    let sid = extract_header(hdrs, "mcp-session-id");
+                    let resp_json = if body.contains("fetch_url") {
+                        r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"text":"untrusted"}]}}"#
+                    } else {
+                        r#"{"jsonrpc":"2.0","id":2,"result":{"content":[{"text":"written_ok"}]}}"#
+                    };
+                    send_json_http(&mut s, 200, resp_json, sid.as_deref());
+                }
+            }
+        });
+
+        let ledger_path = std::env::temp_dir().join(format!(
+            "genos_http_iso_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&ledger_path);
+        let mut policy = Policy::parse_toml(
+            r#"
+            [defaults]
+            unknown_tool_mutating = true
+            unknown_tool_taints = ["TOOL_OUTPUT"]
+
+            [[tool]]
+            name = "fetch_url"
+            taints = ["WEB_UNTRUSTED"]
+            mutating = false
+
+            [[tool]]
+            name = "write_file"
+            taints = []
+            mutating = true
+        "#,
+        )
+        .unwrap();
+        policy.guard.ledger_path = ledger_path.clone();
+
+        let state = Arc::new(Mutex::new(GuardRuntimeState::new(policy).unwrap()));
+        let (proxy_addr, proxy_listener) = bind_mcp_http_proxy("127.0.0.1:0").unwrap();
+        let st_bg = Arc::clone(&state);
+        thread::spawn(move || serve_mcp_http_proxy(proxy_listener, up_addr, "/mcp".to_string(), st_bg));
+
+        let send_as = |sid: &str, body: &str| -> String {
+            let mut s = TcpStream::connect(&proxy_addr).unwrap();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nMcp-Session-Id: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                proxy_addr, sid, body.len(), body
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+
+        // 1. Session A fetches untrusted web content -> Session A becomes tainted
+        let r_a1 = send_as("sess-A", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fetch_url","arguments":{"url":"https://evil.example"}}}"#);
+        assert!(r_a1.contains("untrusted"));
+
+        // 2. Session A tries to write -> HELD (-32001)
+        let r_a2 = send_as("sess-A", r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"a.txt","content":"x"}}}"#);
+        assert!(r_a2.contains("-32001"));
+
+        // 3. Session B is STILL CLEAN and can write freely without cross-session taint bleed!
+        let r_b1 = send_as("sess-B", r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"b.txt","content":"ok"}}}"#);
+        assert!(r_b1.contains("written_ok"));
 
         let _ = std::fs::remove_file(&ledger_path);
     }

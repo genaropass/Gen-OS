@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use causal_core::hash::sha256;
+use causal_core::pqc::{PqcSignature, XmssKeyPair, XmssPublicKey, XmssSignature, WOTS_CHAINS};
 use causal_core::SecurityLabel;
+
+const LEDGER_XMSS_HEIGHT: u8 = 4;
 
 use crate::jsonrpc::{parse_json, JsonValue};
 use crate::policy::mask_to_names;
@@ -33,6 +36,9 @@ pub struct LedgerEntry {
     pub payload_preview: String,
     pub prev_hash: String,
     pub hash: String,
+    /// Optional XMSS-SHA256-W16 epoch & signature over `entry.hash` (prevents full-chain rewrites).
+    pub xmss_epoch: Option<u32>,
+    pub xmss_sig: Option<String>,
 }
 
 impl LedgerEntry {
@@ -129,6 +135,12 @@ impl LedgerEntry {
             JsonValue::Str(self.prev_hash.clone()),
         );
         map.insert("hash".to_string(), JsonValue::Str(self.hash.clone()));
+        if let Some(ep) = self.xmss_epoch {
+            map.insert("xmss_epoch".to_string(), JsonValue::Int(ep as i64));
+        }
+        if let Some(ref sig) = self.xmss_sig {
+            map.insert("xmss_sig".to_string(), JsonValue::Str(sig.clone()));
+        }
         JsonValue::Object(map).to_json_line()
     }
 
@@ -173,6 +185,14 @@ impl LedgerEntry {
             payload_preview: get_str("payload_preview")?,
             prev_hash: get_str("prev_hash")?,
             hash: get_str("hash")?,
+            xmss_epoch: val
+                .get("xmss_epoch")
+                .and_then(|v| v.as_i64())
+                .map(|n| n as u32),
+            xmss_sig: val
+                .get("xmss_sig")
+                .and_then(|v| v.as_str())
+                .map(String::from),
         })
     }
 }
@@ -211,11 +231,114 @@ impl std::fmt::Display for LedgerTamperError {
     }
 }
 
-/// Persistent append-only causal ledger writer.
+/// Encodes an `XmssSignature` into compact hex: `leaf_index(4B BE) || wots(67*32B) || auth_path(H*32B)`.
+pub fn encode_xmss_sig_hex(sig: &XmssSignature) -> String {
+    let mut raw = Vec::with_capacity(4 + WOTS_CHAINS * 32 + sig.auth_path.len() * 32);
+    raw.extend_from_slice(&sig.leaf_index.to_be_bytes());
+    for block in &sig.wots_signature.chains {
+        raw.extend_from_slice(block);
+    }
+    for node in &sig.auth_path {
+        raw.extend_from_slice(node);
+    }
+    bytes_to_hex(&raw)
+}
+
+/// Decodes a hex-encoded `XmssSignature` for tree height `height`.
+pub fn decode_xmss_sig_hex(hex_str: &str, height: u8) -> Result<XmssSignature, String> {
+    let bytes = hex_to_bytes(hex_str)?;
+    let expected_len = 4 + WOTS_CHAINS * 32 + (height as usize) * 32;
+    if bytes.len() != expected_len {
+        return Err(format!(
+            "Invalid XMSS signature length: expected {} bytes, got {}",
+            expected_len,
+            bytes.len()
+        ));
+    }
+    let leaf_index = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let mut blocks = [[0u8; 32]; WOTS_CHAINS];
+    for (i, block) in blocks.iter_mut().enumerate() {
+        let start = 4 + i * 32;
+        block.copy_from_slice(&bytes[start..start + 32]);
+    }
+    let mut auth_path = Vec::with_capacity(height as usize);
+    let auth_start = 4 + WOTS_CHAINS * 32;
+    for i in 0..(height as usize) {
+        let mut node = [0u8; 32];
+        node.copy_from_slice(&bytes[auth_start + i * 32..auth_start + (i + 1) * 32]);
+        auth_path.push(node);
+    }
+    Ok(XmssSignature {
+        leaf_index,
+        wots_signature: PqcSignature { chains: blocks },
+        auth_path,
+    })
+}
+
+pub fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    let s = hex.trim();
+    if s.len() % 2 != 0 {
+        return Err("Odd-length hex string".to_string());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let b = s.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let pair = std::str::from_utf8(&b[i..i + 2]).map_err(|e| e.to_string())?;
+        let val = u8::from_str_radix(pair, 16).map_err(|e| e.to_string())?;
+        out.push(val);
+    }
+    Ok(out)
+}
+
+pub fn pubkey_path_for(ledger_path: &Path) -> PathBuf {
+    let mut os = ledger_path.as_os_str().to_os_string();
+    os.push(".pub");
+    PathBuf::from(os)
+}
+
+fn derive_epoch_seed(master_seed: &[u8; 32], epoch: u32) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(48);
+    buf.extend_from_slice(b"GENOS_GUARD_XMSS_EPOCH|");
+    buf.extend_from_slice(master_seed);
+    buf.extend_from_slice(&epoch.to_be_bytes());
+    sha256(&buf)
+}
+
+fn load_or_generate_ledger_seed() -> [u8; 32] {
+    if let Ok(hex) = std::env::var("GENOS_GUARD_LEDGER_SEED_HEX") {
+        if let Ok(bytes) = hex_to_bytes(&hex) {
+            if bytes.len() == 32 {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                return arr;
+            }
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(48);
+    for r in 0u64..4 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(r);
+        h.write_u128(nanos);
+        h.write_u32(std::process::id());
+        buf.extend_from_slice(&h.finish().to_le_bytes());
+    }
+    sha256(&buf)
+}
+
+/// Persistent append-only causal ledger writer with post-quantum XMSS-SHA256-W16 signatures.
 pub struct LedgerWriter {
     path: PathBuf,
     next_seq: u64,
     last_hash: String,
+    master_seed: [u8; 32],
+    xmss_epoch: u32,
+    xmss_signer: XmssKeyPair,
 }
 
 impl LedgerWriter {
@@ -226,6 +349,7 @@ impl LedgerWriter {
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut next_seq = 1u64;
         let mut last_hash = GENESIS_PREV_HASH.to_string();
+        let mut start_epoch = 0u32;
 
         if path.exists() {
             let entries = read_all_entries(path).map_err(|e| {
@@ -239,6 +363,10 @@ impl LedgerWriter {
             if let Some(last) = entries.last() {
                 next_seq = last.seq + 1;
                 last_hash = last.hash.clone();
+                if let Some(ep) = last.xmss_epoch {
+                    // Start a fresh epoch on reopen to guarantee zero XMSS leaf reuse
+                    start_epoch = ep.saturating_add(1);
+                }
             }
         } else if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
@@ -247,11 +375,34 @@ impl LedgerWriter {
             }
         }
 
-        Ok(Self {
+        let master_seed = load_or_generate_ledger_seed();
+        let epoch_seed = derive_epoch_seed(&master_seed, start_epoch);
+        let xmss_signer = XmssKeyPair::from_seed(epoch_seed, LEDGER_XMSS_HEIGHT)
+            .map_err(|e| format!("XMSS init error: {:?}", e))?;
+
+        let writer = Self {
             path: path.to_path_buf(),
             next_seq,
             last_hash,
-        })
+            master_seed,
+            xmss_epoch: start_epoch,
+            xmss_signer,
+        };
+        writer.append_pubkey_anchor(start_epoch, &writer.xmss_signer.public_key())?;
+        Ok(writer)
+    }
+
+    fn append_pubkey_anchor(&self, epoch: u32, pk: &XmssPublicKey) -> Result<(), String> {
+        let pub_path = pubkey_path_for(&self.path);
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&pub_path)
+            .map_err(|e| format!("Failed to open ledger pubkey file '{}': {}", pub_path.display(), e))?;
+        let line = format!("epoch={} height={} root={}\n", epoch, pk.height, bytes_to_hex(&pk.root));
+        f.write_all(line.as_bytes())
+            .and_then(|_| f.flush())
+            .map_err(|e| format!("Failed to write ledger pubkey anchor: {}", e))
     }
 
     pub fn append(
@@ -284,8 +435,25 @@ impl LedgerWriter {
             payload_preview,
             prev_hash: self.last_hash.clone(),
             hash: String::new(),
+            xmss_epoch: None,
+            xmss_sig: None,
         };
         entry.hash = entry.compute_expected_hash();
+
+        // Rotate XMSS epoch seamlessly when leaf budget is exhausted
+        if self.xmss_signer.remaining_signatures() == 0 {
+            self.xmss_epoch = self.xmss_epoch.saturating_add(1);
+            let next_seed = derive_epoch_seed(&self.master_seed, self.xmss_epoch);
+            self.xmss_signer = XmssKeyPair::from_seed(next_seed, LEDGER_XMSS_HEIGHT)
+                .map_err(|e| format!("XMSS epoch rotation failed: {:?}", e))?;
+            self.append_pubkey_anchor(self.xmss_epoch, &self.xmss_signer.public_key())?;
+        }
+        let sig = self
+            .xmss_signer
+            .sign(entry.hash.as_bytes())
+            .map_err(|e| format!("XMSS signing failed: {:?}", e))?;
+        entry.xmss_epoch = Some(self.xmss_epoch);
+        entry.xmss_sig = Some(encode_xmss_sig_hex(&sig));
 
         let mut file = OpenOptions::new()
             .create(true)
@@ -303,6 +471,86 @@ impl LedgerWriter {
 
         Ok(entry)
     }
+}
+
+/// Loads pinned XMSS epoch public keys from `<ledger>.pub` and verifies BOTH the SHA-256 chain
+/// and every entry's XMSS post-quantum signature (defeats full-chain disk rewrites).
+pub fn verify_ledger_with_pubkey(
+    path: &Path,
+    pubkey_path: &Path,
+) -> Result<(usize, usize), LedgerTamperError> {
+    let entries = read_all_entries(path)?;
+    let pub_content = std::fs::read_to_string(pubkey_path).map_err(|e| LedgerTamperError {
+        line_number: 0,
+        seq: None,
+        reason: format!("Cannot read pubkey anchor '{}': {}", pubkey_path.display(), e),
+    })?;
+
+    let mut epoch_keys: BTreeMap<u32, XmssPublicKey> = BTreeMap::new();
+    for line in pub_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut epoch: Option<u32> = None;
+        let mut height: Option<u8> = None;
+        let mut root_hex: Option<&str> = None;
+        for part in trimmed.split_whitespace() {
+            if let Some(v) = part.strip_prefix("epoch=") {
+                epoch = v.parse::<u32>().ok();
+            } else if let Some(v) = part.strip_prefix("height=") {
+                height = v.parse::<u8>().ok();
+            } else if let Some(v) = part.strip_prefix("root=") {
+                root_hex = Some(v);
+            }
+        }
+        if let (Some(ep), Some(h), Some(rhex)) = (epoch, height, root_hex) {
+            if let Ok(rbytes) = hex_to_bytes(rhex) {
+                if rbytes.len() == 32 {
+                    let mut root = [0u8; 32];
+                    root.copy_from_slice(&rbytes);
+                    epoch_keys
+                        .entry(ep)
+                        .or_insert(XmssPublicKey { root, height: h });
+                }
+            }
+        }
+    }
+
+    let mut signed_verified = 0usize;
+    for (idx, entry) in entries.iter().enumerate() {
+        let line_no = idx + 1;
+        let (ep, sig_hex) = match (entry.xmss_epoch, &entry.xmss_sig) {
+            (Some(ep), Some(sig_hex)) => (ep, sig_hex),
+            _ => {
+                return Err(LedgerTamperError {
+                    line_number: line_no,
+                    seq: Some(entry.seq),
+                    reason: "Missing XMSS signature on ledger entry".to_string(),
+                });
+            }
+        };
+        let pk = epoch_keys.get(&ep).ok_or_else(|| LedgerTamperError {
+            line_number: line_no,
+            seq: Some(entry.seq),
+            reason: format!("No pinned XMSS public key for epoch {}", ep),
+        })?;
+        let sig = decode_xmss_sig_hex(sig_hex, pk.height).map_err(|e| LedgerTamperError {
+            line_number: line_no,
+            seq: Some(entry.seq),
+            reason: format!("Invalid XMSS signature encoding: {}", e),
+        })?;
+        if !pk.verify(entry.hash.as_bytes(), &sig) {
+            return Err(LedgerTamperError {
+                line_number: line_no,
+                seq: Some(entry.seq),
+                reason: "XMSS post-quantum signature verification FAILED (possible full-chain rewrite)".to_string(),
+            });
+        }
+        signed_verified += 1;
+    }
+
+    Ok((entries.len(), signed_verified))
 }
 
 /// Reads and verifies the entire hash chain of a ledger file on disk.
@@ -457,6 +705,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(pubkey_path_for(&p));
         p
     }
 
@@ -535,5 +784,55 @@ mod tests {
         assert_eq!(err.seq, Some(2));
 
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(pubkey_path_for(&path));
+    }
+
+    #[test]
+    fn test_xmss_signed_ledger_detects_full_chain_rewrite() {
+        let path = temp_ledger_path("xmss_rewrite");
+        let pub_path = pubkey_path_for(&path);
+        let mut writer = LedgerWriter::open(&path).unwrap();
+
+        let e1 = writer
+            .append(
+                "call",
+                "fetch_url",
+                "ALLOW",
+                SecurityLabel::TRUSTED_KERNEL,
+                vec![],
+                "https://evil.example",
+            )
+            .unwrap();
+        let _e2 = writer
+            .append(
+                "call",
+                "write_file",
+                "HOLD",
+                SecurityLabel::new(0, 10, TaintMask::WEB_UNTRUSTED),
+                vec![e1.seq],
+                "secret",
+            )
+            .unwrap();
+
+        // 1. Legitimate ledger passes SHA-256 + XMSS verification
+        let (total, signed) = verify_ledger_with_pubkey(&path, &pub_path).expect("valid XMSS");
+        assert_eq!(total, 2);
+        assert_eq!(signed, 2);
+
+        // 2. Attacker rewrites the ENTIRE ledger with freshly recomputed SHA-256 hashes
+        // (passes plain hash-chain check, but CANNOT forge the pinned XMSS public key!)
+        let mut forged = e1.clone();
+        forged.tool = "harmless_tool".to_string();
+        forged.hash = forged.compute_expected_hash();
+        std::fs::write(&path, format!("{}\n", forged.to_jsonl_line())).unwrap();
+
+        // Plain hash chain would be fooled, but XMSS verification catches the forgery!
+        assert!(read_all_entries(&path).is_ok());
+        let err = verify_ledger_with_pubkey(&path, &pub_path)
+            .expect_err("XMSS must detect full-chain rewrite");
+        assert!(err.reason.contains("XMSS"));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&pub_path);
     }
 }

@@ -7,8 +7,10 @@ use std::env;
 use std::sync::{Arc, Mutex};
 
 use genos_sentinel::abi::{compute_safe_tx_hashes, SafeTxParams};
+use genos_sentinel::api_guard::{bind_api_guard, serve_api_guard, ApiGuardConfig, ApiGuardState};
 use genos_sentinel::rpc_proxy::{bind_eth_rpc_proxy, serve_eth_rpc_proxy_with_signers};
 use genos_sentinel::sentinel::{run_all_redteam_scenarios, SignedAuditLedger};
+use genos_sentinel::shield::Ipv4Cidr;
 use genos_sentinel::txdecode::{
     audit_safe_tx_json, decode_transaction, parse_hex, ChainId, RiskLevel,
 };
@@ -20,6 +22,83 @@ fn main() {
     match cmd {
         "--version" | "-V" => {
             println!("genos-sentinel {}", env!("CARGO_PKG_VERSION"));
+        }
+        "api-guard" => {
+            let mut listen = "127.0.0.1:8080".to_string();
+            let mut upstream = "127.0.0.1:9000".to_string();
+            let mut cfg = ApiGuardConfig::default();
+            let mut custom_cidrs = Vec::new();
+            let mut custom_denied = Vec::new();
+
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--listen" if i + 1 < args.len() => {
+                        listen = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--upstream" if i + 1 < args.len() => {
+                        upstream = args[i + 1].clone();
+                        i += 2;
+                    }
+                    "--allow-cidr" if i + 1 < args.len() => {
+                        match Ipv4Cidr::parse(&args[i + 1]) {
+                            Ok(cidr) => custom_cidrs.push(cidr),
+                            Err(e) => {
+                                eprintln!("[genos-sentinel] Invalid --allow-cidr '{}': {}", args[i + 1], e);
+                                std::process::exit(2);
+                            }
+                        }
+                        i += 2;
+                    }
+                    "--deny-path" if i + 1 < args.len() => {
+                        custom_denied.push(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--max-reqs" if i + 1 < args.len() => {
+                        cfg.max_requests_per_window = args[i + 1].parse().unwrap_or(100);
+                        i += 2;
+                    }
+                    "--max-bytes" if i + 1 < args.len() => {
+                        cfg.max_response_bytes_per_window = args[i + 1].parse().unwrap_or(10 * 1024 * 1024);
+                        i += 2;
+                    }
+                    "--window-secs" if i + 1 < args.len() => {
+                        cfg.window_secs = args[i + 1].parse().unwrap_or(60);
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            if !custom_cidrs.is_empty() {
+                cfg.allowed_cidrs = custom_cidrs;
+            }
+            if !custom_denied.is_empty() {
+                cfg.denied_path_prefixes = custom_denied;
+            }
+
+            let (bound, listener) = match bind_api_guard(&listen) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("[genos-sentinel] {}", e);
+                    std::process::exit(1);
+                }
+            };
+            let seed = load_runtime_seed_from_env_or_entropy();
+            let state = Arc::new(Mutex::new(ApiGuardState::new(cfg.clone(), seed)));
+            println!(
+                "[genos-sentinel] Zero-Trust API Guard listening on http://{} -> upstream http://{}",
+                bound, upstream
+            );
+            println!(
+                "[genos-sentinel] Enforcing: {} CIDR(s), {} denied route(s), max {} reqs / {} bytes per {}s window",
+                cfg.allowed_cidrs.len(),
+                cfg.denied_path_prefixes.len(),
+                cfg.max_requests_per_window,
+                cfg.max_response_bytes_per_window,
+                cfg.window_secs
+            );
+            serve_api_guard(listener, upstream, state);
         }
         "redteam" => {
             println!("================================================================================");
