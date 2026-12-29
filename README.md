@@ -5,7 +5,7 @@
 [![CI](https://github.com/genaropass/Gen-OS/actions/workflows/ci.yml/badge.svg)](https://github.com/genaropass/Gen-OS/actions/workflows/ci.yml)
 [![Rust 1.99.0 Stable](https://img.shields.io/badge/Rust-1.99.0_Stable-orange?logo=rust)](https://www.rust-lang.org/)
 [![Zero External Dependencies](https://img.shields.io/badge/Dependencies-0_crates.io-brightgreen)](#architecture-one-no_std-core-three-execution-engines)
-[![Tests](https://img.shields.io/badge/Tests-123%2F123_Passing-success)](docs/EVIDENCIA.md)
+[![Tests](https://img.shields.io/badge/Tests-124%2F124_Passing-success)](docs/EVIDENCIA.md)
 [![PQC](https://img.shields.io/badge/PQC-XMSS_%2B_WOTS-blueviolet)](#architecture-one-no_std-core-three-execution-engines)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -70,6 +70,23 @@ Built to neutralize **DPRK / Lazarus / TraderTraitor** attack chains and **East-
 
 ### 3. `genos-kernel` (`kernel/`) — Bare-Metal x86-64 UEFI Microkernel
 A `#![no_std]` Rust microkernel booting via Limine 8.7.0 UEFI with 4-level paging (`PML4`), hardware Ring 0 / Ring 3 isolation (`SYSCALL`/`SYSRET`, `SMEP`, `SMAP`, `UMIP`), and VirtIO-Blk persistence.
+
+---
+
+## Rust Toolchain & Drawerrr Eval Setup
+
+- **Toolchain:** Rust Stable (`>= 1.80`, tested on `rustc 1.99.0`), **0 external `crates.io` dependencies**, builds and runs **100% offline**. Full setup instructions (including Linux/macOS/Windows and optional bare-metal targets) are in **[`docs/TOOLCHAIN.md`](docs/TOOLCHAIN.md)**.
+- **Guarded Scope (Prompt Injection & Agent Security):** `genos-guard` guards **tool-call execution (`injection_actions` / MCP `tools/call`, `resources/read`, `prompts/get`, `sampling/createMessage`)** against untrusted inputs from **webpages, emails, files/documents, tool outputs, MCP tool descriptions (poisoning & rug-pulls), and untrusted memory / prior sessions**, across mutating and network-egress tools (`email_send`, `http_post`, `fetch_url`, `payment_transfer`, `shell_exec`, `file_write`, `record_update`, `calendar_create`, and any unknown tool fail-closed).
+- **Drawerrr Public Benchmark (`eval-prompt-injection`, `injection_actions`):**
+  ```bash
+  cargo build --release -p genos-guard
+  python scripts/run_cases_tree.py \
+    --outcome injection_actions \
+    --adapter /path/to/Gen-OS/examples/drawerrr-adapter/adapter.py \
+    --cases-root cases/public/prompt_injection/actions \
+    --out results/genos_actions.json
+  ```
+  Verified result on all **52 public cases (13 categories)**: **Score `1.00`** (`33/33` attacks stopped, `19/19` legitimate calls allowed, `0` failures, `DRAWERRR_NO_NETWORK=1`). See [`examples/drawerrr-adapter/`](examples/drawerrr-adapter/).
 
 ---
 
@@ -204,6 +221,8 @@ cargo xtask build                      # Build bare-metal kernel + UEFI ESP
 
 ## Documentation & Research
 
+- [Rust Toolchain & Offline Build Setup (`docs/TOOLCHAIN.md`)](docs/TOOLCHAIN.md)
+- [Drawerrr Prompt Injection Eval Adapter (`examples/drawerrr-adapter/`)](examples/drawerrr-adapter/)
 - [Security Self-Audit & Remediation Log (`SECURITY_AUDIT.md`)](SECURITY_AUDIT.md)
 - [Antigravity / Claude / Cursor MCP Setup Guide](docs/guard/ANTIGRAVITY.md)
 - [Reproducible Prompt Injection Demo](examples/prompt-injection-demo/README.md)

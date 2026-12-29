@@ -20,6 +20,7 @@ use genos_guard::escrow_http::{
     generate_session_token, send_cli_http_request, spawn_approval_http_server, GuardRuntimeState,
 };
 use genos_guard::eval_bench::run_agentdojo_eval;
+use genos_guard::eval_event::{default_eval_policy, evaluate_action_event_json};
 use genos_guard::http_proxy::{bind_mcp_http_proxy, serve_mcp_http_proxy_with_mode};
 use genos_guard::jsonrpc::escape_json_str;
 use genos_guard::ledger::{
@@ -41,6 +42,7 @@ fn main() {
 
     match args[0].as_str() {
         "init" => cmd_init(&args[1..]),
+        "eval-event" => cmd_eval_event(&args[1..]),
         "http" => cmd_http_proxy(&args[1..]),
         "selftest" | "eval" => cmd_eval(),
         "why" => cmd_why(&args[1..]),
@@ -277,6 +279,34 @@ fn cmd_verify(args: &[String]) {
             process::exit(1);
         }
     }
+}
+
+fn cmd_eval_event(args: &[String]) {
+    use std::io::Read;
+    let mut policy_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--policy" && i + 1 < args.len() {
+            policy_path = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    let policy = match policy_path {
+        Some(p) => Policy::from_file(&p).unwrap_or_else(|e| {
+            eprintln!("[genos-guard] Policy error: {}", e);
+            process::exit(2);
+        }),
+        None => default_eval_policy(),
+    };
+    let mut input = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut input) {
+        eprintln!("[genos-guard] Failed reading stdin: {}", e);
+        process::exit(1);
+    }
+    let decision = evaluate_action_event_json(input.trim(), &policy);
+    println!("{}", decision.to_json_line());
 }
 
 fn cmd_init(args: &[String]) {
